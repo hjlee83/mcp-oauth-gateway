@@ -1,0 +1,765 @@
+//! End-to-end tests of the OAuth flow and the proxy. Central Auth and the upstream MCP server are
+//! local fakes on 127.0.0.1; nothing here calls a real external API.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use axum::response::Response;
+use axum::routing::{any, post};
+use tower::ServiceExt;
+use url::Url;
+
+use super::*;
+use crate::config::Route;
+use crate::util::temp_dir;
+
+const SECRET: &str = "fixture-client-secret-not-a-real-one";
+const REDIRECT: &str = "https://connector.example/oauth/callback";
+const BASE: &str = "https://mcp.example";
+
+#[derive(Default)]
+struct Fake {
+    /// The PKCE challenge the gateway sent to Central Auth (copied in by the test).
+    challenge: String,
+    email: String,
+    allowed_by: String,
+    /// Headers and URI the upstream saw on its last request.
+    seen: Vec<(String, String)>,
+    seen_uri: String,
+    upstream_status: u16,
+}
+
+async fn spawn(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn fakes(fake: Arc<Mutex<Fake>>) -> (String, String) {
+    let f = fake.clone();
+    let central = Router::new().route(
+        "/token",
+        post(move |req: Request| {
+            let f = f.clone();
+            async move {
+                let bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+                let form = parse_pairs(std::str::from_utf8(&bytes).unwrap());
+                let get = |k: &str| single(&form, k).unwrap().to_string();
+                let f = f.lock().unwrap();
+                let ok = get("grant_type") == "authorization_code"
+                    && get("client_id") == "mcp-gateway"
+                    && get("redirect_uri") == format!("{BASE}/oauth/callback")
+                    && get("code") == "central-code"
+                    && pkce_challenge(&get("code_verifier")) == f.challenge;
+                if !ok {
+                    return Response::builder()
+                        .status(400)
+                        .body(Body::from("bad"))
+                        .unwrap();
+                }
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"sub": "u1", "email": f.email, "allowed_by": f.allowed_by})
+                            .to_string(),
+                    ))
+                    .unwrap()
+            }
+        }),
+    );
+    let f = fake.clone();
+    let upstream = Router::new().fallback(any(move |req: Request| {
+        let f = f.clone();
+        async move {
+            let mut f = f.lock().unwrap();
+            f.seen = req
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            f.seen_uri = req.uri().to_string();
+            let status = if f.upstream_status == 0 {
+                200
+            } else {
+                f.upstream_status
+            };
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header("mcp-session-id", "sess-1")
+                .header("set-cookie", "upstream=1")
+                .body(Body::from("data: {}\n\n"))
+                .unwrap()
+        }
+    }));
+    (spawn(central).await, spawn(upstream).await)
+}
+
+fn config(central: &str, upstream: &str) -> Config {
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "github".to_string(),
+        Route {
+            upstream: format!("{upstream}/mcp/"),
+            header: "Authorization".into(),
+            value: "Bearer pat-value".into(),
+            extra_headers: BTreeMap::new(),
+            allowed_tools: None,
+        },
+    );
+    let mut extra = BTreeMap::new();
+    extra.insert("X-Fixed".to_string(), "1".to_string());
+    routes.insert(
+        "stitch".to_string(),
+        Route {
+            upstream: format!("{upstream}/stitch"),
+            header: "X-Goog-Api-Key".into(),
+            value: "stitch-value".into(),
+            extra_headers: extra,
+            allowed_tools: None,
+        },
+    );
+    Config {
+        base_url: BASE.into(),
+        addr: String::new(),
+        data_dir: temp_dir(),
+        client_id: "gemini".into(),
+        client_secret: SECRET.into(),
+        redirect_uris: vec![REDIRECT.into()],
+        central_auth_url: central.into(),
+        central_client_id: "mcp-gateway".into(),
+        allowed_emails: vec!["owner@example.com".into()],
+        access_ttl: Duration::from_secs(30 * 86_400),
+        refresh_ttl: Duration::from_secs(90 * 86_400),
+        routes,
+    }
+}
+
+struct Harness {
+    app: Router,
+    fake: Arc<Mutex<Fake>>,
+}
+
+async fn harness() -> Harness {
+    let fake = Arc::new(Mutex::new(Fake {
+        email: "Owner@Example.com".into(),
+        allowed_by: "users".into(),
+        ..Fake::default()
+    }));
+    let (central, upstream) = fakes(fake.clone()).await;
+    let cfg = config(&central, &upstream);
+    let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    let app = router(Arc::new(App {
+        cfg,
+        store,
+        http: http_client(),
+    }));
+    Harness { app, fake }
+}
+
+async fn send(app: &Router, req: Request) -> (StatusCode, axum::http::HeaderMap, String) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn get_req(uri: &str) -> Request {
+    Request::builder().uri(uri).body(Body::empty()).unwrap()
+}
+
+fn form_req(uri: &str, basic: Option<(&str, &str)>, pairs: &[(&str, &str)]) -> Request {
+    let body = form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish();
+    let mut b = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some((id, secret)) = basic {
+        b = b.header(
+            header::AUTHORIZATION,
+            format!("Basic {}", STANDARD.encode(format!("{id}:{secret}"))),
+        );
+    }
+    b.body(Body::from(body)).unwrap()
+}
+
+fn location(headers: &axum::http::HeaderMap) -> Url {
+    Url::parse(headers[header::LOCATION].to_str().unwrap()).unwrap()
+}
+
+fn param(u: &Url, key: &str) -> String {
+    u.query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}
+
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+fn authorize_uri(extra: &str) -> String {
+    format!(
+        "/oauth/authorize?response_type=code&client_id=gemini&redirect_uri={}&state=st-1&code_challenge={}&code_challenge_method=S256{extra}",
+        form_urlencoded::byte_serialize(REDIRECT.as_bytes()).collect::<String>(),
+        pkce_challenge(VERIFIER),
+    )
+}
+
+/// Runs authorize and callback; returns the connector's redirect.
+async fn login(h: &Harness, extra: &str) -> Url {
+    let (status, headers, _) = send(&h.app, get_req(&authorize_uri(extra))).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let to_central = location(&headers);
+    assert_eq!(to_central.path(), "/authorize");
+    assert_eq!(param(&to_central, "client_id"), "mcp-gateway");
+    assert_eq!(
+        param(&to_central, "redirect_uri"),
+        format!("{BASE}/oauth/callback")
+    );
+    assert_eq!(param(&to_central, "code_challenge_method"), "S256");
+    h.fake.lock().unwrap().challenge = param(&to_central, "code_challenge");
+    let flow = param(&to_central, "state");
+    let (status, headers, _) = send(
+        &h.app,
+        get_req(&format!("/oauth/callback?code=central-code&state={flow}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    location(&headers)
+}
+
+async fn tokens(h: &Harness) -> serde_json::Value {
+    let back = login(h, "").await;
+    assert!(back.as_str().starts_with(REDIRECT));
+    assert_eq!(param(&back, "state"), "st-1");
+    let code = param(&back, "code");
+    let (status, headers, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            Some(("gemini", SECRET)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn bearer(uri: &str, token: &str) -> Request {
+    Request::builder()
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::COOKIE, "session=secret")
+        .header("mcp-session-id", "sess-1")
+        .header("x-forwarded-for", "1.2.3.4")
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn full_flow_issues_30_day_tokens_and_proxies_with_the_route_credential() {
+    let h = harness().await;
+    let t = tokens(&h).await;
+    assert_eq!(t["token_type"], "Bearer");
+    assert_eq!(t["expires_in"], 30 * 86_400);
+    let access = t["access_token"].as_str().unwrap();
+
+    let (status, headers, body) = send(&h.app, bearer("/github/x/repos?page=2", access)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "data: {}\n\n");
+    assert_eq!(headers["content-type"], "text/event-stream");
+    assert_eq!(headers["mcp-session-id"], "sess-1");
+    assert!(
+        !headers.contains_key("set-cookie"),
+        "upstream cookies are not passed back"
+    );
+
+    let f = h.fake.lock().unwrap();
+    assert_eq!(f.seen_uri, "/mcp/x/repos?page=2");
+    let seen = |k: &str| f.seen.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    assert_eq!(seen("authorization").as_deref(), Some("Bearer pat-value"));
+    assert_eq!(seen("mcp-session-id").as_deref(), Some("sess-1"));
+    assert_eq!(seen("cookie"), None);
+    assert_eq!(seen("x-forwarded-for"), None);
+}
+
+#[tokio::test]
+async fn second_route_gets_its_own_header_and_root_path() {
+    let h = harness().await;
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap();
+    let (status, _, _) = send(&h.app, bearer("/stitch", access)).await;
+    assert_eq!(status, StatusCode::OK);
+    let f = h.fake.lock().unwrap();
+    assert_eq!(f.seen_uri, "/stitch");
+    let seen = |k: &str| f.seen.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    assert_eq!(seen("x-goog-api-key").as_deref(), Some("stitch-value"));
+    assert_eq!(seen("x-fixed").as_deref(), Some("1"));
+    assert_eq!(
+        seen("authorization"),
+        None,
+        "the connector's token never goes upstream"
+    );
+}
+
+#[tokio::test]
+async fn proxy_requires_a_valid_token() {
+    let h = harness().await;
+    let (status, headers, _) = send(&h.app, get_req("/github")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        headers[header::WWW_AUTHENTICATE],
+        format!("Bearer resource_metadata=\"{BASE}/.well-known/oauth-protected-resource/github\"")
+    );
+    let (status, headers, _) = send(&h.app, bearer("/github", "forged")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        headers[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .contains("invalid_token")
+    );
+    assert!(
+        h.fake.lock().unwrap().seen_uri.is_empty(),
+        "nothing reached the upstream"
+    );
+    let (status, _, _) = send(&h.app, get_req("/unknown")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn proxy_refuses_paths_that_leave_the_route() {
+    let h = harness().await;
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap();
+    for path in ["/github/../x", "/github/a/%2e%2e/x", "/github/a%2fb"] {
+        let (status, _, _) = send(&h.app, bearer(path, access)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    assert!(upstream_target("https://u.example/mcp/", "", None).is_some());
+    assert_eq!(
+        upstream_target("https://u.example/mcp/", "/a", Some("q=1")).as_deref(),
+        Some("https://u.example/mcp/a?q=1")
+    );
+}
+
+#[tokio::test]
+async fn upstream_credential_rejection_is_not_an_oauth_challenge() {
+    let h = harness().await;
+    let t = tokens(&h).await;
+    h.fake.lock().unwrap().upstream_status = 401;
+    let (status, headers, _) = send(
+        &h.app,
+        bearer("/github", t["access_token"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!headers.contains_key(header::WWW_AUTHENTICATE));
+}
+
+#[tokio::test]
+async fn refresh_rotates_and_reuse_is_refused() {
+    let h = harness().await;
+    let t = tokens(&h).await;
+    let refresh = t["refresh_token"].as_str().unwrap();
+    let pairs = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
+    let (status, _, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            None,
+            &[
+                pairs[0],
+                pairs[1],
+                ("client_id", "gemini"),
+                ("client_secret", SECRET),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "client_secret_post works");
+    let next: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(next["refresh_token"], t["refresh_token"]);
+    let (status, _, _) = send(
+        &h.app,
+        form_req("/oauth/token", Some(("gemini", SECRET)), &pairs),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a used refresh token is refused"
+    );
+    let (status, _, _) = send(
+        &h.app,
+        bearer("/github", next["access_token"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "reuse revoked the family");
+}
+
+#[tokio::test]
+async fn token_endpoint_checks_client_code_and_pkce() {
+    let h = harness().await;
+    let back = login(&h, "").await;
+    let code = param(&back, "code");
+    let exchange = |secret: &'static str, verifier: &'static str, code: String| {
+        form_req(
+            "/oauth/token",
+            Some(("gemini", secret)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", verifier),
+            ],
+        )
+    };
+    let (status, headers, body) = send(
+        &h.app,
+        exchange(
+            "wrong-secret-wrong-secret-wrong-secret",
+            VERIFIER,
+            code.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("invalid_client"));
+    assert!(headers.contains_key(header::WWW_AUTHENTICATE));
+
+    let (status, _, body) = send(
+        &h.app,
+        exchange(
+            SECRET,
+            "wrong-verifier-wrong-verifier-wrong-verifier-x",
+            code.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("invalid_grant"));
+    let (status, _, _) = send(&h.app, exchange(SECRET, VERIFIER, code)).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the code was consumed by the failed attempt"
+    );
+
+    let (status, _, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            Some(("gemini", SECRET)),
+            &[("grant_type", "password")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("unsupported_grant_type"));
+}
+
+#[tokio::test]
+async fn authorize_refuses_unknown_redirects_and_clients_without_redirecting() {
+    let h = harness().await;
+    let bad = "/oauth/authorize?response_type=code&client_id=gemini&redirect_uri=https://evil.example/cb&state=x";
+    let (status, headers, _) = send(&h.app, get_req(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!headers.contains_key(header::LOCATION));
+    let (status, _, _) = send(
+        &h.app,
+        get_req(&authorize_uri("").replace("client_id=gemini", "client_id=other")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, headers, _) = send(
+        &h.app,
+        get_req(
+            &authorize_uri("").replace("code_challenge_method=S256", "code_challenge_method=plain"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(param(&location(&headers), "error"), "invalid_request");
+}
+
+#[tokio::test]
+async fn only_the_allowed_owner_gets_a_code() {
+    let h = harness().await;
+    h.fake.lock().unwrap().email = "someone@example.com".into();
+    let back = login(&h, "").await;
+    assert_eq!(param(&back, "error"), "access_denied");
+    assert!(param(&back, "code").is_empty());
+
+    let h = harness().await;
+    h.fake.lock().unwrap().allowed_by = "open".into();
+    let back = login(&h, "").await;
+    assert_eq!(param(&back, "error"), "access_denied");
+
+    let (status, _, _) = send(
+        &h.app,
+        get_req("/oauth/callback?code=central-code&state=unknown"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_route_bound_token_works_on_every_route() {
+    let h = harness().await;
+    let back = login(
+        &h,
+        &format!(
+            "&resource={}",
+            form_urlencoded::byte_serialize(format!("{BASE}/github").as_bytes())
+                .collect::<String>()
+        ),
+    )
+    .await;
+    let code = param(&back, "code");
+    let (_, _, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            Some(("gemini", SECRET)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+            ],
+        ),
+    )
+    .await;
+    let t: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let access = t["access_token"].as_str().unwrap();
+    assert_eq!(
+        send(&h.app, bearer("/github", access)).await.0,
+        StatusCode::OK
+    );
+    // The connector reuses one token for every connector of this issuer (a 403 here broke Stitch).
+    assert_eq!(
+        send(&h.app, bearer("/stitch", access)).await.0,
+        StatusCode::OK
+    );
+    {
+        let f = h.fake.lock().unwrap();
+        let seen = |k: &str| f.seen.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(seen("x-goog-api-key").as_deref(), Some("stitch-value"));
+        assert_eq!(seen("authorization"), None);
+    }
+
+    let (status, headers, _) = send(
+        &h.app,
+        get_req(&authorize_uri("&resource=https://other.example/x")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(param(&location(&headers), "error"), "invalid_target");
+}
+
+#[tokio::test]
+async fn revoke_ends_the_session() {
+    let h = harness().await;
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap();
+    let (status, _, _) = send(
+        &h.app,
+        form_req(
+            "/oauth/revoke",
+            Some(("gemini", SECRET)),
+            &[("token", access)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        send(&h.app, bearer("/github", access)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn metadata_documents() {
+    let h = harness().await;
+    let (status, _, body) = send(&h.app, get_req("/.well-known/oauth-authorization-server")).await;
+    assert_eq!(status, StatusCode::OK);
+    let m: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(m["issuer"], BASE);
+    assert_eq!(m["token_endpoint"], format!("{BASE}/oauth/token"));
+    assert_eq!(m["code_challenge_methods_supported"][0], "S256");
+
+    let (status, _, body) = send(
+        &h.app,
+        get_req("/.well-known/oauth-protected-resource/github"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let m: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(m["resource"], format!("{BASE}/github"));
+    assert_eq!(m["authorization_servers"][0], BASE);
+    let (status, _, _) = send(
+        &h.app,
+        get_req("/.well-known/oauth-protected-resource/nope"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(send(&h.app, get_req("/healthz")).await.0, StatusCode::OK);
+}
+
+#[test]
+fn filters_tools_list_in_json_and_sse() {
+    let allowed = vec!["list_issues".to_string(), "get_commit".to_string()];
+
+    let json_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "tools": [
+                {"name": "list_issues", "description": "ok"},
+                {"name": "delete_repo", "description": "blocked"},
+                {"name": "get_commit", "description": "ok"}
+            ]
+        }
+    })
+    .to_string();
+    let filtered_json = filter_json_tools_list(json_body.as_bytes(), &allowed);
+    let parsed: serde_json::Value = serde_json::from_slice(&filtered_json).unwrap();
+    let names: Vec<&str> = parsed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["list_issues", "get_commit"]);
+
+    let sse_body = format!("event: message\ndata: {json_body}\n\n");
+    let filtered_sse = String::from_utf8(filter_sse_tools_list(sse_body.as_bytes(), &allowed)).unwrap();
+    assert!(filtered_sse.starts_with("event: message\ndata: "));
+    assert!(filtered_sse.contains("list_issues"));
+    assert!(filtered_sse.contains("get_commit"));
+    assert!(!filtered_sse.contains("delete_repo"));
+}
+
+#[tokio::test]
+async fn allowed_tools_blocks_disallowed_call_and_filters_proxy_response() {
+    let fake = Arc::new(Mutex::new(Fake {
+        email: "owner@example.com".into(),
+        allowed_by: "users".into(),
+        ..Default::default()
+    }));
+    let (central, _) = fakes(fake.clone()).await;
+
+    let upstream_fake = Arc::new(Mutex::new(Fake::default()));
+    let uf = upstream_fake.clone();
+    let upstream_router = Router::new().fallback(any(move |req: Request| {
+        let f = uf.clone();
+        async move {
+            let bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+            let req_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            f.lock().unwrap().seen_uri = req_json["method"].as_str().unwrap_or("").to_string();
+            let body = if req_json["method"] == "tools/list" {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_json["id"],
+                    "result": {
+                        "tools": [
+                            {"name": "list_issues"},
+                            {"name": "dangerous_tool"}
+                        ]
+                    }
+                })
+                .to_string()
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_json["id"],
+                    "result": {"content": [{"type": "text", "text": "ok"}]}
+                })
+                .to_string()
+            };
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        }
+    }));
+    let upstream_url = spawn(upstream_router).await;
+
+    let mut cfg = config(&central, &upstream_url);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    let app = router(Arc::new(App {
+        cfg,
+        store,
+        http: http_client(),
+    }));
+    let h = Harness { app, fake };
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap();
+
+    // 1. tools/list is filtered
+    let list_req = Request::builder()
+        .method("POST")
+        .uri("/github")
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+        .unwrap();
+    let (st, _, body) = send(&h.app, list_req).await;
+    assert_eq!(st, StatusCode::OK);
+    let list_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["result"]["tools"][0]["name"], "list_issues");
+
+    // 2. tools/call for disallowed tool is blocked before upstream
+    upstream_fake.lock().unwrap().seen_uri.clear();
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/github")
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dangerous_tool"}}"#,
+        ))
+        .unwrap();
+    let (st, _, body) = send(&h.app, bad_req).await;
+    assert_eq!(st, StatusCode::OK);
+    let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err_json["error"]["code"], -32601);
+    assert_eq!(err_json["error"]["message"], "Tool not allowed by gateway");
+    assert!(upstream_fake.lock().unwrap().seen_uri.is_empty());
+
+    // 3. tools/call for allowed tool reaches upstream
+    let ok_req = Request::builder()
+        .method("POST")
+        .uri("/github")
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_issues"}}"#,
+        ))
+        .unwrap();
+    let (st, _, body) = send(&h.app, ok_req).await;
+    assert_eq!(st, StatusCode::OK);
+    let ok_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ok_json["result"]["content"][0]["text"], "ok");
+    assert_eq!(upstream_fake.lock().unwrap().seen_uri, "tools/call");
+}

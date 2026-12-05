@@ -1,0 +1,840 @@
+//! HTTP surface: OAuth 2.0 authorization server for one confidential client (the MCP connector),
+//! login delegated to Central Auth, and the credential-adding reverse proxy for each route.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::Response;
+use axum::routing::{any, get, post};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
+use serde_json::json;
+use url::{Url, form_urlencoded};
+
+use crate::config::Config;
+use crate::store::{CODE_TTL, Code, FLOW_TTL, Flow, Issued, Store, StoreError};
+use crate::util::{ct_eq, loggable, now_secs, pkce_challenge, random_token, valid_pkce_value};
+
+const FORM_LIMIT: usize = 16 * 1024;
+const PROXY_BODY_LIMIT: usize = 8 * 1024 * 1024;
+/// Request headers passed to the upstream MCP server. Everything else (the connector's
+/// `Authorization`, cookies, forwarding headers) is dropped.
+const FORWARD_REQUEST: &[&str] = &[
+    "accept",
+    "content-type",
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "last-event-id",
+];
+const FORWARD_RESPONSE: &[&str] = &[
+    "content-type",
+    "mcp-session-id",
+    "cache-control",
+    "retry-after",
+];
+
+pub struct App {
+    pub cfg: Config,
+    pub store: Store,
+    pub http: reqwest::Client,
+}
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        // Never follow a redirect: it could carry a route credential to another host.
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("mcp-gateway")
+        .build()
+        .expect("the HTTP client builds with static settings")
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/.well-known/oauth-authorization-server", get(as_metadata))
+        .route("/.well-known/oauth-protected-resource", get(pr_metadata))
+        .route(
+            "/.well-known/oauth-protected-resource/{route}",
+            get(pr_metadata),
+        )
+        .route("/oauth/authorize", get(authorize))
+        .route("/oauth/callback", get(callback))
+        .route("/oauth/token", post(token))
+        .route("/oauth/revoke", post(revoke))
+        .route("/{route}", any(proxy))
+        .route("/{route}/{*rest}", any(proxy))
+        .fallback(not_found)
+        .with_state(app)
+}
+
+// ---- small response helpers ----
+
+fn text(status: StatusCode, body: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(format!("{body}\n")))
+        .unwrap()
+}
+
+fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::PRAGMA, "no-cache")
+        .body(Body::from(value.to_string()))
+        .unwrap()
+}
+
+fn oauth_error(status: StatusCode, code: &str) -> Response {
+    json_response(status, json!({ "error": code }))
+}
+
+fn redirect(location: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// `base` with `pairs` appended to its query (keeps a query the base already has).
+fn with_query(base: &str, pairs: &[(&str, &str)]) -> String {
+    let mut u = match Url::parse(base) {
+        Ok(u) => u,
+        Err(_) => return base.to_string(),
+    };
+    {
+        let mut q = u.query_pairs_mut();
+        for (k, v) in pairs {
+            if !v.is_empty() {
+                q.append_pair(k, v);
+            }
+        }
+    }
+    u.to_string()
+}
+
+fn parse_pairs(raw: &str) -> Vec<(String, String)> {
+    form_urlencoded::parse(raw.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+/// The single value of `key`; a repeated parameter is treated as invalid (RFC 6749 3.1).
+fn single<'a>(pairs: &'a [(String, String)], key: &str) -> Result<&'a str, ()> {
+    let mut found = pairs.iter().filter(|(k, _)| k == key);
+    match (found.next(), found.next()) {
+        (None, _) => Ok(""),
+        (Some((_, v)), None) => Ok(v.as_str()),
+        _ => Err(()),
+    }
+}
+
+// ---- metadata ----
+
+async fn health(State(app): State<Arc<App>>) -> Response {
+    if app.store.writable() {
+        text(StatusCode::OK, "ok")
+    } else {
+        text(StatusCode::SERVICE_UNAVAILABLE, "store unavailable")
+    }
+}
+
+async fn as_metadata(State(app): State<Arc<App>>) -> Response {
+    let b = &app.cfg.base_url;
+    let auth_methods = ["client_secret_basic", "client_secret_post"];
+    json_response(
+        StatusCode::OK,
+        json!({
+            "issuer": b,
+            "authorization_endpoint": format!("{b}/oauth/authorize"),
+            "token_endpoint": format!("{b}/oauth/token"),
+            "revocation_endpoint": format!("{b}/oauth/revoke"),
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_methods_supported": auth_methods,
+            "revocation_endpoint_auth_methods_supported": auth_methods,
+            "code_challenge_methods_supported": ["S256"],
+        }),
+    )
+}
+
+async fn pr_metadata(State(app): State<Arc<App>>, req: Request) -> Response {
+    let b = &app.cfg.base_url;
+    let route = req
+        .uri()
+        .path()
+        .strip_prefix("/.well-known/oauth-protected-resource")
+        .unwrap_or("")
+        .trim_matches('/');
+    let resource = if route.is_empty() {
+        b.clone()
+    } else if app.cfg.routes.contains_key(route) {
+        format!("{b}/{route}")
+    } else {
+        return text(StatusCode::NOT_FOUND, "unknown route");
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "resource": resource,
+            "authorization_servers": [b],
+            "bearer_methods_supported": ["header"],
+        }),
+    )
+}
+
+/// RFC 8707 `resource`: empty or the gateway origin means every route; `<base>/<route>[/...]`
+/// binds the token to that route. Anything else is refused.
+fn parse_resource(cfg: &Config, raw: &str) -> Result<Option<String>, ()> {
+    let raw = raw.trim_end_matches('/');
+    if raw.is_empty() || raw == cfg.base_url {
+        return Ok(None);
+    }
+    let rest = raw
+        .strip_prefix(cfg.base_url.as_str())
+        .and_then(|r| r.strip_prefix('/'))
+        .ok_or(())?;
+    let name = rest.split('/').next().unwrap_or("");
+    if cfg.routes.contains_key(name) {
+        Ok(Some(name.to_string()))
+    } else {
+        Err(())
+    }
+}
+
+// ---- authorization endpoint ----
+
+async fn authorize(State(app): State<Arc<App>>, req: Request) -> Response {
+    let q = parse_pairs(req.uri().query().unwrap_or(""));
+    let cfg = &app.cfg;
+    let get = |k: &str| single(&q, k);
+    let (Ok(client_id), Ok(redirect_uri)) = (get("client_id"), get("redirect_uri")) else {
+        return text(StatusCode::BAD_REQUEST, "invalid request");
+    };
+    if !ct_eq(client_id, &cfg.client_id) {
+        eprintln!(
+            "authorize refused: unknown client_id=\"{}\"",
+            loggable(client_id, 128)
+        );
+        return text(StatusCode::BAD_REQUEST, "unknown client");
+    }
+    if !cfg.redirect_uris.iter().any(|u| u == redirect_uri) {
+        // This line is how the connector's real redirect URI is found: add it to OAUTH_REDIRECT_URIS.
+        eprintln!(
+            "authorize refused: unregistered redirect_uri=\"{}\" (add it to OAUTH_REDIRECT_URIS to allow it)",
+            loggable(redirect_uri, 512)
+        );
+        return text(StatusCode::BAD_REQUEST, "redirect_uri is not registered");
+    }
+    // From here on errors go back to the connector (RFC 6749 4.1.2.1).
+    let state = get("state").unwrap_or("");
+    let back = |code: &str| {
+        redirect(&with_query(
+            redirect_uri,
+            &[("error", code), ("state", state)],
+        ))
+    };
+    let (Ok(response_type), Ok(state_ok), Ok(challenge), Ok(method), Ok(resource), Ok(scope)) = (
+        get("response_type"),
+        get("state"),
+        get("code_challenge"),
+        get("code_challenge_method"),
+        get("resource"),
+        get("scope"),
+    ) else {
+        return back("invalid_request");
+    };
+    if response_type != "code" {
+        return back("unsupported_response_type");
+    }
+    if state_ok.len() > 1024 || scope.len() > 512 {
+        return back("invalid_request");
+    }
+    let code_challenge = if challenge.is_empty() {
+        None
+    } else if method == "S256" && valid_pkce_value(challenge) {
+        Some(challenge.to_string())
+    } else {
+        return back("invalid_request");
+    };
+    let Ok(resource) = parse_resource(cfg, resource) else {
+        return back("invalid_target");
+    };
+
+    let verifier = random_token(32);
+    let flow_id = app.store.put_flow(Flow {
+        redirect_uri: redirect_uri.to_string(),
+        state: state_ok.to_string(),
+        code_challenge,
+        resource,
+        scope: scope.to_string(),
+        central_verifier: verifier.clone(),
+        expires_at: now_secs() + FLOW_TTL,
+    });
+    redirect(&with_query(
+        &format!("{}/authorize", cfg.central_auth_url),
+        &[
+            ("client_id", &cfg.central_client_id),
+            ("redirect_uri", &cfg.central_redirect_uri()),
+            ("state", &flow_id),
+            ("code_challenge", &pkce_challenge(&verifier)),
+            ("code_challenge_method", "S256"),
+        ],
+    ))
+}
+
+/// The user fields this gateway reads from Central Auth's `/token` response.
+#[derive(Deserialize)]
+struct CentralUser {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    allowed_by: String,
+}
+
+async fn callback(State(app): State<Arc<App>>, req: Request) -> Response {
+    let q = parse_pairs(req.uri().query().unwrap_or(""));
+    let get = |k: &str| single(&q, k).unwrap_or("");
+    let Some(flow) = app.store.take_flow(get("state"), now_secs()) else {
+        return text(
+            StatusCode::BAD_REQUEST,
+            "this login expired or was already used; start the connection again",
+        );
+    };
+    let back = |code: &str| {
+        redirect(&with_query(
+            &flow.redirect_uri,
+            &[("error", code), ("state", &flow.state)],
+        ))
+    };
+    if !get("error").is_empty() || get("code").is_empty() {
+        eprintln!(
+            "callback: Central Auth returned error=\"{}\"",
+            loggable(get("error"), 64)
+        );
+        return back("access_denied");
+    }
+
+    let cfg = &app.cfg;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", cfg.central_client_id.as_str()),
+        ("redirect_uri", &cfg.central_redirect_uri()),
+        ("code", get("code")),
+        ("code_verifier", flow.central_verifier.as_str()),
+    ];
+    let body = form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form)
+        .finish();
+    let sent = app
+        .http
+        .post(format!("{}/token", cfg.central_auth_url))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .timeout(Duration::from_secs(15))
+        .body(body)
+        .send()
+        .await;
+    let user: CentralUser = match sent {
+        Ok(r) if r.status().is_success() => match r
+            .bytes()
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("callback: unreadable Central Auth response: {e}");
+                return back("server_error");
+            }
+        },
+        Ok(r) => {
+            eprintln!("callback: Central Auth /token answered {}", r.status());
+            return back(if r.status() == StatusCode::FORBIDDEN {
+                "access_denied"
+            } else {
+                "server_error"
+            });
+        }
+        Err(e) => {
+            eprintln!("callback: Central Auth unreachable: {e}");
+            return back("server_error");
+        }
+    };
+    let email = user.email.to_ascii_lowercase();
+    if user.allowed_by != "users" || !cfg.allowed_emails.contains(&email) {
+        eprintln!("callback: login refused (not an allowed user)");
+        return back("access_denied");
+    }
+
+    let code = app.store.put_code(Code {
+        redirect_uri: flow.redirect_uri.clone(),
+        code_challenge: flow.code_challenge.clone(),
+        resource: flow.resource.clone(),
+        scope: flow.scope.clone(),
+        expires_at: now_secs() + CODE_TTL,
+    });
+    eprintln!("callback: owner signed in, code issued");
+    redirect(&with_query(
+        &flow.redirect_uri,
+        &[("code", &code), ("state", &flow.state)],
+    ))
+}
+
+// ---- token and revocation endpoints ----
+
+/// Client authentication by HTTP Basic (RFC 6749 2.3.1, form-encoded parts) or form fields.
+fn client_authenticated(cfg: &Config, headers: &HeaderMap, form: &[(String, String)]) -> bool {
+    let decode = |s: &str| {
+        form_urlencoded::parse(format!("v={s}").as_bytes())
+            .next()
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    let (id, secret) = if let Some(basic) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+    {
+        let Ok(raw) = STANDARD.decode(basic.trim()) else {
+            return false;
+        };
+        let Ok(raw) = String::from_utf8(raw) else {
+            return false;
+        };
+        let Some((id, secret)) = raw.split_once(':') else {
+            return false;
+        };
+        (decode(id), decode(secret))
+    } else {
+        let (Ok(id), Ok(secret)) = (single(form, "client_id"), single(form, "client_secret"))
+        else {
+            return false;
+        };
+        (id.to_string(), secret.to_string())
+    };
+    // Evaluate both comparisons so the timing does not tell which part was wrong.
+    let id_ok = ct_eq(&id, &cfg.client_id);
+    let secret_ok = ct_eq(&secret, &cfg.client_secret);
+    id_ok & secret_ok
+}
+
+async fn read_form(req: Request) -> Result<(HeaderMap, Vec<(String, String)>), Box<Response>> {
+    let (parts, body) = req.into_parts();
+    let ct = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ct.starts_with("application/x-www-form-urlencoded") {
+        return Err(Box::new(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )));
+    }
+    let bytes = axum::body::to_bytes(body, FORM_LIMIT).await.map_err(|_| {
+        Box::new(oauth_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
+        ))
+    })?;
+    let raw = String::from_utf8(bytes.to_vec())
+        .map_err(|_| Box::new(oauth_error(StatusCode::BAD_REQUEST, "invalid_request")))?;
+    Ok((parts.headers, parse_pairs(&raw)))
+}
+
+fn invalid_client(headers: &HeaderMap) -> Response {
+    let mut r = oauth_error(StatusCode::UNAUTHORIZED, "invalid_client");
+    if headers.contains_key(header::AUTHORIZATION) {
+        r.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"mcp-gateway\""),
+        );
+    }
+    r
+}
+
+fn issued_response(app: &App, t: Issued) -> Response {
+    let mut body = json!({
+        "access_token": t.access_token,
+        "token_type": "Bearer",
+        "expires_in": app.cfg.access_ttl.as_secs(),
+        "refresh_token": t.refresh_token,
+    });
+    if !t.scope.is_empty() {
+        body["scope"] = json!(t.scope);
+    }
+    json_response(StatusCode::OK, body)
+}
+
+fn store_failure(e: StoreError) -> Response {
+    match e {
+        StoreError::InvalidGrant => oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"),
+        StoreError::Io(e) => {
+            eprintln!("token store write failed: {e}");
+            oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+        }
+    }
+}
+
+async fn token(State(app): State<Arc<App>>, req: Request) -> Response {
+    let (headers, form) = match read_form(req).await {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if !client_authenticated(&app.cfg, &headers, &form) {
+        eprintln!("token refused: client authentication failed");
+        return invalid_client(&headers);
+    }
+    let get = |k: &str| single(&form, k);
+    let Ok(grant_type) = get("grant_type") else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let now = now_secs();
+    match grant_type {
+        "authorization_code" => {
+            let (Ok(code), Ok(redirect_uri), Ok(verifier), Ok(resource)) = (
+                get("code"),
+                get("redirect_uri"),
+                get("code_verifier"),
+                get("resource"),
+            ) else {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+            };
+            let Some(c) = app.store.take_code(code, now) else {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
+            };
+            if c.redirect_uri != redirect_uri {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
+            }
+            if let Some(challenge) = &c.code_challenge
+                && (!valid_pkce_value(verifier) || !ct_eq(&pkce_challenge(verifier), challenge))
+            {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
+            }
+            if !resource.is_empty() && parse_resource(&app.cfg, resource) != Ok(c.resource.clone())
+            {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_target");
+            }
+            match app.store.issue(c.resource, c.scope, now) {
+                Ok(t) => {
+                    eprintln!("token: issued a new token family");
+                    issued_response(&app, t)
+                }
+                Err(e) => store_failure(e),
+            }
+        }
+        "refresh_token" => {
+            let Ok(refresh) = get("refresh_token") else {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+            };
+            match app.store.refresh(refresh, now) {
+                Ok(t) => issued_response(&app, t),
+                Err(e) => store_failure(e),
+            }
+        }
+        _ => oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
+    }
+}
+
+async fn revoke(State(app): State<Arc<App>>, req: Request) -> Response {
+    let (headers, form) = match read_form(req).await {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if !client_authenticated(&app.cfg, &headers, &form) {
+        return invalid_client(&headers);
+    }
+    let Ok(token) = single(&form, "token") else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    match app.store.revoke(token, now_secs()) {
+        Ok(()) => text(StatusCode::OK, ""),
+        Err(e) => store_failure(e),
+    }
+}
+
+// ---- proxy ----
+
+fn unauthorized(app: &App, route: &str, presented: bool) -> Response {
+    let meta = format!(
+        "{}/.well-known/oauth-protected-resource/{route}",
+        app.cfg.base_url
+    );
+    let challenge = if presented {
+        format!("Bearer error=\"invalid_token\", resource_metadata=\"{meta}\"")
+    } else {
+        format!("Bearer resource_metadata=\"{meta}\"")
+    };
+    let mut r = text(StatusCode::UNAUTHORIZED, "authorization required");
+    if let Ok(v) = HeaderValue::from_str(&challenge) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
+/// `upstream` plus the request path below the route, or `None` when the path tries to leave it.
+fn upstream_target(upstream: &str, rest: &str, query: Option<&str>) -> Option<String> {
+    if rest.contains('\\')
+        || rest.split('/').any(|seg| {
+            let s = seg.to_ascii_lowercase();
+            s == "." || s == ".." || s.contains("%2e") || s.contains("%2f") || s.contains("%5c")
+        })
+    {
+        return None;
+    }
+    let mut target = if rest.is_empty() || rest == "/" {
+        upstream.to_string()
+    } else {
+        format!("{}{rest}", upstream.trim_end_matches('/'))
+    };
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        target.push('?');
+        target.push_str(q);
+    }
+    // Defense in depth: the parsed target must still be on the upstream host.
+    let (t, u) = (Url::parse(&target).ok()?, Url::parse(upstream).ok()?);
+    (t.origin() == u.origin()).then_some(target)
+}
+
+async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
+    let started = Instant::now();
+    let path = req.uri().path().to_string();
+    let name = path
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let Some(route) = app.cfg.routes.get(&name) else {
+        return not_found_path(&path);
+    };
+
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    let Some(bearer) = bearer.filter(|b| !b.is_empty()) else {
+        eprintln!("proxy {} /{name} -> 401 (no bearer token)", req.method());
+        return unauthorized(&app, &name, false);
+    };
+    let Some(rec) = app.store.access(bearer, now_secs()) else {
+        eprintln!(
+            "proxy {} /{name} -> 401 (unknown or expired token)",
+            req.method()
+        );
+        return unauthorized(&app, &name, true);
+    };
+    // Every route belongs to the one owner and the one client. The Gemini connector reuses a token
+    // across connectors of the same issuer (one bound to /github reaches /stitch), so a route
+    // mismatch is logged and allowed instead of answered with 403.
+    if let Some(bound) = rec.resource.as_deref().filter(|r| *r != name) {
+        eprintln!("proxy /{name}: accepted a token bound to /{bound}");
+    }
+
+    let method = req.method().clone();
+    if !matches!(method, Method::GET | Method::POST | Method::DELETE) {
+        return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let rest = &path[1 + name.len()..];
+    let Some(target) = upstream_target(&route.upstream, rest, req.uri().query()) else {
+        return text(StatusCode::BAD_REQUEST, "invalid path");
+    };
+
+    let (parts, body) = req.into_parts();
+    let body = match axum::body::to_bytes(body, PROXY_BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    };
+    let mut filter_tools_list = false;
+    if let Some(allowed) = route.allowed_tools.as_deref() {
+        if method == Method::POST && !body.is_empty() {
+            if let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                let rpc_method = req_json.get("method").and_then(|m| m.as_str());
+                if rpc_method == Some("tools/call") {
+                    let tool_name = req_json
+                        .get("params")
+                        .and_then(|p| p.get("name"))
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("");
+                    if !allowed.iter().any(|a| a == tool_name) {
+                        let id = req_json
+                            .get("id")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32601,
+                                "message": "Tool not allowed by gateway"
+                            }
+                        })
+                        .to_string();
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(payload))
+                            .unwrap_or_else(|_| {
+                                text(StatusCode::INTERNAL_SERVER_ERROR, "response error")
+                            });
+                    }
+                } else if rpc_method == Some("tools/list") {
+                    filter_tools_list = true;
+                }
+            }
+        }
+    }
+    let mut out = app.http.request(method.clone(), &target);
+    for name in FORWARD_REQUEST {
+        if let Some(v) = parts.headers.get(*name) {
+            out = out.header(*name, v.clone());
+        }
+    }
+    for (k, v) in &route.extra_headers {
+        out = out.header(k.as_str(), v.as_str());
+    }
+    out = out.header(route.header.as_str(), route.value.as_str());
+    if !body.is_empty() {
+        out = out.body(body);
+    }
+
+    let upstream = match out.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "proxy {method} /{name}: upstream error: {}",
+                e.without_url()
+            );
+            return text(StatusCode::BAD_GATEWAY, "upstream unreachable");
+        }
+    };
+    let status = upstream.status();
+    eprintln!(
+        "proxy {method} /{name} -> {} ({} ms)",
+        status.as_u16(),
+        started.elapsed().as_millis()
+    );
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        // The upstream rejected the gateway's own credential. Passing its 401 through would make
+        // the connector restart OAuth against this gateway, which cannot fix it.
+        return text(
+            StatusCode::BAD_GATEWAY,
+            "upstream rejected the gateway credential for this route",
+        );
+    }
+    let mut resp = Response::builder().status(status.as_u16());
+    for name in FORWARD_RESPONSE {
+        if let Some(v) = upstream.headers().get(*name) {
+            resp = resp.header(*name, v.clone());
+        }
+    }
+    if filter_tools_list && status == StatusCode::OK {
+        if let Some(allowed) = route.allowed_tools.as_deref() {
+            let content_type = upstream
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let raw = match upstream.bytes().await {
+                Ok(b) => b,
+                Err(_) => return text(StatusCode::BAD_GATEWAY, "bad upstream response"),
+            };
+            let filtered = if content_type.contains("text/event-stream") {
+                filter_sse_tools_list(&raw, allowed)
+            } else {
+                filter_json_tools_list(&raw, allowed)
+            };
+            return resp
+                .body(Body::from(filtered))
+                .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "bad upstream response"));
+        }
+    }
+    resp.body(Body::from_stream(upstream.bytes_stream()))
+        .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "bad upstream response"))
+}
+
+fn filter_tools_value(val: &mut serde_json::Value, allowed: &[String]) -> bool {
+    let Some(tools) = val
+        .get_mut("result")
+        .and_then(|r| r.get_mut("tools"))
+        .and_then(|t| t.as_array_mut())
+    else {
+        return false;
+    };
+    tools.retain(|tool| {
+        tool.get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|name| allowed.iter().any(|a| a == name))
+    });
+    true
+}
+
+fn filter_json_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return raw.to_vec();
+    };
+    if filter_tools_value(&mut val, allowed) {
+        serde_json::to_vec(&val).unwrap_or_else(|_| raw.to_vec())
+    } else {
+        raw.to_vec()
+    }
+}
+
+fn filter_sse_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return raw.to_vec();
+    };
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let has_nl = chunk.ends_with('\n');
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let has_cr = line.ends_with('\r');
+        if let Some(data_part) = line_no_cr.strip_prefix("data:") {
+            let trimmed = data_part.trim();
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if filter_tools_value(&mut val, allowed) {
+                    if let Ok(serialized) = serde_json::to_string(&val) {
+                        out.push_str("data: ");
+                        out.push_str(&serialized);
+                        if has_cr {
+                            out.push('\r');
+                        }
+                        if has_nl {
+                            out.push('\n');
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(chunk);
+    }
+    out.into_bytes()
+}
+
+fn not_found_path(path: &str) -> Response {
+    eprintln!("not found: {}", loggable(path, 200));
+    text(StatusCode::NOT_FOUND, "not found")
+}
+
+async fn not_found(req: Request) -> Response {
+    not_found_path(req.uri().path())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,44 @@
+# Route table: one [routes.<name>] per remote MCP server, served at https://<gateway>/<name>.
+#   upstream       the remote MCP endpoint (https only, or http for internal/private IP)
+#   header         the credential header the gateway adds
+#   value_env      environment variable holding the credential
+#   prefix         optional text before the credential, for example "Bearer "
+#   extra_headers  optional fixed, non-secret headers
+#   allowed_tools  optional whitelist of allowed MCP tool names
+# Adding a route: add a table here, set its credential variable, and restart.
+
+[routes.github]
+upstream = "https://api.githubcopilot.com/mcp/"
+header = "Authorization"
+value_env = "GITHUB_PAT"
+prefix = "Bearer "
+allowed_tools = [
+  "list_issues",
+  "issue_read",
+  "issue_write",
+  "add_issue_comment",
+  "search_issues",
+  "get_file_contents",
+  "search_code",
+  "list_commits",
+  "get_commit",
+  "list_branches",
+  "list_pull_requests",
+  "pull_request_read",
+  "create_repository",
+]
+
+[routes.stitch]
+upstream = "https://stitch.googleapis.com/mcp"
+header = "X-Goog-Api-Key"
+value_env = "STITCH_API_KEY"
+allowed_tools = [
+  "list_projects",
+  "get_project",
+  "list_screens",
+  "get_screen",
+  "download_file",
+  "create_project",
+  "generate_screen_from_text",
+  "edit_screens",
+]

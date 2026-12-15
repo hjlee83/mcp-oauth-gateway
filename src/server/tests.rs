@@ -1633,3 +1633,333 @@ async fn allowed_tools_proxy_handles_large_args_ids_and_malformed_params() {
     assert_eq!(resp["result"]["received_bytes"], expected_len);
     assert_eq!(*upstream_hits.lock().unwrap(), 1);
 }
+
+#[test]
+fn sse_tools_filter_handles_chunk_splits_utf8_crlf_and_passthrough() {
+    let allowed = vec!["list_issues".to_string()];
+
+    // Build an SSE stream exercising:
+    // - leading comment + invalid UTF-8 comment line
+    // - CRLF event with multi-byte UTF-8 ("🦀 日本語") in tool description
+    // - non-JSON data line
+    // - JSON data line without result.tools
+    // - invalid UTF-8 data line
+    // - trailing partial line at EOF without \n
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b": keepalive\r\n");
+    payload.extend_from_slice(b": bad-\xff\xfe-utf8\n");
+    payload.extend_from_slice(
+        concat!(
+            "event: message\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[",
+            "{\"name\":\"list_issues\",\"description\":\"🦀 日本語\"},",
+            "{\"name\":\"delete_repo\",\"description\":\"blocked\"}",
+            "]}}\r\n",
+            "\r\n",
+            "data: not-json-at-all\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\n",
+        )
+        .as_bytes(),
+    );
+    payload.extend_from_slice(b"data: \xff\xfe\n\n");
+    payload.extend_from_slice(
+        br#"data: {"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"list_issues"},{"name":"secret"}]}}"#,
+    );
+
+    // Feed 1 byte at a time so every multi-byte UTF-8 sequence, \r\n, and JSON token is split.
+    let mut filter = SseToolsFilter::new(allowed, 64 * 1024);
+    let mut out = Vec::new();
+    for b in &payload {
+        filter.push_chunk(Bytes::copy_from_slice(&[*b])).unwrap();
+        while let Some(chunk) = filter.pop_ready() {
+            out.extend_from_slice(&chunk);
+        }
+    }
+    filter.finish().unwrap();
+    while let Some(chunk) = filter.pop_ready() {
+        out.extend_from_slice(&chunk);
+    }
+
+    assert!(out.starts_with(b": keepalive\r\n: bad-\xff\xfe-utf8\nevent: message\r\ndata: "));
+    assert!(
+        out.windows(b"data: \xff\xfe\n\n".len())
+            .any(|w| w == b"data: \xff\xfe\n\n")
+    );
+
+    let lossy = String::from_utf8_lossy(&out);
+    assert!(
+        lossy.contains("🦀 日本語"),
+        "multi-byte UTF-8 preserved: {lossy}"
+    );
+    assert!(lossy.contains("list_issues"));
+    assert!(!lossy.contains("delete_repo"));
+    assert!(!lossy.contains("secret"));
+    assert!(lossy.contains("data: not-json-at-all\n\n"));
+    assert!(lossy.contains(r#"data: {"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#));
+    assert!(lossy.contains("\r\n\r\n"), "CRLF event boundary preserved");
+    assert!(
+        !lossy.ends_with('\n'),
+        "trailing partial line without newline preserves empty EOL"
+    );
+}
+
+#[test]
+fn sse_tools_filter_enforces_line_and_event_buffer_limits() {
+    let allowed = vec!["list_issues".to_string()];
+
+    // 1. Single line exceeding limit without newline aborts immediately.
+    let mut f = SseToolsFilter::new(allowed.clone(), 32);
+    let err = f.push_chunk(Bytes::from(vec![b'a'; 33])).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    // 2. Multi-line event whose combined data lines exceed limit aborts immediately.
+    let mut f = SseToolsFilter::new(allowed.clone(), 40);
+    f.push_chunk(Bytes::from_static(b"data: 01234567890123456789\n"))
+        .unwrap(); // 27 bytes
+    let err = f
+        .push_chunk(Bytes::from_static(b"data: 01234567890123456789\n"))
+        .unwrap_err(); // 54 > 40
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    // 3. Event right at the limit followed by CRLF blank line flushes and resets budget.
+    let line = b"data: 01234567890123456789\r\n"; // 28 bytes
+    let mut f = SseToolsFilter::new(allowed, line.len());
+    for _ in 0..5 {
+        f.push_chunk(Bytes::from_static(line)).unwrap();
+        f.push_chunk(Bytes::from_static(b"\r\n")).unwrap();
+        let mut emitted = Vec::new();
+        while let Some(c) = f.pop_ready() {
+            emitted.extend_from_slice(&c);
+        }
+        assert_eq!(emitted, [line.as_slice(), b"\r\n"].concat());
+    }
+    f.finish().unwrap();
+}
+
+#[tokio::test]
+async fn sse_tools_list_streams_incrementally_before_upstream_eof() {
+    struct ReceiverStream(tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>);
+
+    impl Stream for ReceiverStream {
+        type Item = Result<Bytes, io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    let fake = Arc::new(Mutex::new(Fake {
+        email: "owner@example.com".into(),
+        allowed_by: "users".into(),
+        ..Default::default()
+    }));
+    let (central, _) = fakes(fake.clone()).await;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate_up = gate.clone();
+    let upstream_router = Router::new().fallback(any(move |_req: Request| {
+        let gate = gate_up.clone();
+        async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let first_event = concat!(
+                    "event: message\n",
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[",
+                    "{\"name\":\"list_issues\"},{\"name\":\"delete_repo\"}]}}\n\n",
+                );
+                let _ = tx.send(Ok(Bytes::from_static(first_event.as_bytes()))).await;
+                // Keep the SSE stream open until the test explicitly releases it after verifying TTFB.
+                gate.notified().await;
+                let second_event = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"done\":true}}\n\n";
+                let _ = tx
+                    .send(Ok(Bytes::from_static(second_event.as_bytes())))
+                    .await;
+            });
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(ReceiverStream(rx)))
+                .unwrap()
+        }
+    }));
+    let upstream_url = spawn(upstream_router).await;
+
+    let mut cfg = config(&central, &upstream_url);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    let app = router(Arc::new(App {
+        cfg,
+        store,
+        http: http_client(),
+    }));
+    let h = Harness {
+        app: app.clone(),
+        fake,
+    };
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap().to_string();
+
+    // Serve the gateway on a real local TCP socket so we test true HTTP streaming.
+    let gateway_url = spawn(app).await;
+    let client = http_client();
+    let mut resp = client
+        .post(format!("{gateway_url}/github"))
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // First filtered event must arrive immediately BEFORE we release the upstream gate.
+    let mut first_buf = String::new();
+    while !first_buf.contains("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+            .await
+            .expect("first SSE event must arrive before upstream EOF")
+            .unwrap()
+            .expect("stream must not close before first event");
+        first_buf.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(first_buf.contains("event: message\n"));
+    assert!(first_buf.contains("list_issues"));
+    assert!(!first_buf.contains("delete_repo"));
+
+    // Release upstream to send the second event and close cleanly.
+    gate.notify_one();
+    let mut rest = String::new();
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+        rest.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(rest.contains(r#""done":true"#));
+}
+
+#[tokio::test]
+async fn tools_list_response_limits_enforce_502_on_json_and_abort_sse_stream() {
+    struct ChunkStream(VecDeque<Bytes>);
+
+    impl Stream for ChunkStream {
+        type Item = Result<Bytes, io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front().map(Ok))
+        }
+    }
+
+    let fake = Arc::new(Mutex::new(Fake {
+        email: "owner@example.com".into(),
+        allowed_by: "users".into(),
+        ..Default::default()
+    }));
+    let (central, _) = fakes(fake.clone()).await;
+
+    let upstream_router = Router::new().fallback(any(|req: Request| async move {
+        let mode = req
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        match mode.as_str() {
+            "big-json-cl" => {
+                // Known Content-Length > TOOLS_LIST_RESPONSE_LIMIT.
+                let body = vec![b' '; TOOLS_LIST_RESPONSE_LIMIT + 1];
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+            "big-json-chunked" => {
+                // Chunked JSON response without Content-Length exceeding TOOLS_LIST_RESPONSE_LIMIT.
+                let mut chunks = VecDeque::new();
+                let chunk = Bytes::from(vec![b' '; 1024 * 1024]);
+                for _ in 0..9 {
+                    chunks.push_back(chunk.clone());
+                }
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from_stream(ChunkStream(chunks)))
+                    .unwrap()
+            }
+            "big-sse-line" => {
+                // Single SSE data: line exceeding TOOLS_LIST_RESPONSE_LIMIT.
+                let mut chunks = VecDeque::new();
+                chunks.push_back(Bytes::from_static(b"data: "));
+                let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
+                for _ in 0..9 {
+                    chunks.push_back(chunk.clone());
+                }
+                chunks.push_back(Bytes::from_static(b"\n\n"));
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(ChunkStream(chunks)))
+                    .unwrap()
+            }
+            _ => Response::builder().status(400).body(Body::empty()).unwrap(),
+        }
+    }));
+    let upstream_url = spawn(upstream_router).await;
+
+    let mut cfg = config(&central, &upstream_url);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    let app = router(Arc::new(App {
+        cfg,
+        store,
+        http: http_client(),
+    }));
+    let h = Harness {
+        app: app.clone(),
+        fake,
+    };
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap().to_string();
+    let gateway_url = spawn(app).await;
+    let client = http_client();
+
+    // 1. Oversized JSON with Content-Length returns 502 Bad Gateway.
+    let resp = client
+        .post(format!("{gateway_url}/github"))
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("mcp-session-id", "big-json-cl")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+    // 2. Oversized chunked JSON without Content-Length returns 502 Bad Gateway.
+    let resp = client
+        .post(format!("{gateway_url}/github"))
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("mcp-session-id", "big-json-chunked")
+        .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+    // 3. Oversized SSE line aborts the response stream with an error.
+    let resp = client
+        .post(format!("{gateway_url}/github"))
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("mcp-session-id", "big-sse-line")
+        .body(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_res = resp.bytes().await;
+    assert!(
+        body_res.is_err(),
+        "oversized SSE line must abort the stream with an error"
+    );
+}

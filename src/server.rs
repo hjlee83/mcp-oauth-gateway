@@ -1,7 +1,7 @@
 //! HTTP surface: OAuth 2.0 authorization server for one confidential client (the MCP connector),
 //! login delegated to Central Auth, and the credential-adding reverse proxy for each route.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::pin::Pin;
@@ -689,7 +689,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
     };
     let mut filter_tools_list = false;
-    if let Some(allowed) = route.allowed_tools.as_deref()
+    if let Some(allowed) = route.allowed_tools.as_ref()
         && method == Method::POST
         && !body.is_empty()
     {
@@ -766,7 +766,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     if filter_tools_list
         && status == StatusCode::OK
-        && let Some(allowed) = route.allowed_tools.as_deref()
+        && let Some(allowed) = route.allowed_tools.as_ref()
     {
         let content_type = upstream
             .headers()
@@ -777,7 +777,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         if content_type.contains("text/event-stream") {
             let stream = SseToolsFilterStream::new(
                 upstream.bytes_stream(),
-                allowed.to_vec(),
+                allowed.clone(),
                 TOOLS_LIST_RESPONSE_LIMIT,
             );
             return resp
@@ -1118,7 +1118,7 @@ impl<'de> Deserialize<'de> for RpcPayload {
     }
 }
 
-fn check_allowed_tools_request(body: &[u8], allowed: &[String]) -> AllowlistCheck {
+fn check_allowed_tools_request(body: &[u8], allowed: &HashSet<String>) -> AllowlistCheck {
     if body.starts_with(b"\xef\xbb\xbf") {
         return AllowlistCheck::InvalidBody;
     }
@@ -1150,14 +1150,14 @@ fn check_allowed_tools_request(body: &[u8], allowed: &[String]) -> AllowlistChec
     }
 }
 
-fn check_allowed_tools_object(item: RpcRequest, allowed: &[String]) -> AllowlistCheck {
+fn check_allowed_tools_object(item: RpcRequest, allowed: &HashSet<String>) -> AllowlistCheck {
     let rpc_method = match item.method {
         RpcMethod::Missing => None,
         RpcMethod::Valid(ref m) => Some(m.as_str()),
     };
     if rpc_method == Some("tools/call") {
         let tool_name = item.params.name.as_deref().unwrap_or("");
-        if !allowed.iter().any(|a| a == tool_name) {
+        if !allowed.contains(tool_name) {
             return AllowlistCheck::DisallowedTool { id: item.id };
         }
     } else if rpc_method == Some("tools/list") {
@@ -1170,7 +1170,7 @@ fn check_allowed_tools_object(item: RpcRequest, allowed: &[String]) -> Allowlist
     }
 }
 
-fn filter_tools_value(val: &mut serde_json::Value, allowed: &[String]) -> bool {
+fn filter_tools_value(val: &mut serde_json::Value, allowed: &HashSet<String>) -> bool {
     match val {
         serde_json::Value::Array(items) => {
             let mut modified = false;
@@ -1192,7 +1192,7 @@ fn filter_tools_value(val: &mut serde_json::Value, allowed: &[String]) -> bool {
             tools.retain(|tool| {
                 tool.get("name")
                     .and_then(|n| n.as_str())
-                    .is_some_and(|name| allowed.iter().any(|a| a == name))
+                    .is_some_and(|name| allowed.contains(name))
             });
             true
         }
@@ -1219,7 +1219,7 @@ async fn read_bounded_response(
     Ok(buf)
 }
 
-fn filter_json_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
+fn filter_json_tools_list(raw: &[u8], allowed: &HashSet<String>) -> Vec<u8> {
     let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw) else {
         return raw.to_vec();
     };
@@ -1240,7 +1240,7 @@ fn split_line_ending(chunk: &str) -> (&str, &str) {
     }
 }
 
-fn filter_sse_json_payload(payload: &str, allowed: &[String]) -> Option<String> {
+fn filter_sse_json_payload(payload: &str, allowed: &HashSet<String>) -> Option<String> {
     let mut val = serde_json::from_str::<serde_json::Value>(payload).ok()?;
     if !filter_tools_value(&mut val, allowed) {
         return None;
@@ -1262,7 +1262,7 @@ struct SseEventLine {
 }
 
 struct SseToolsFilter {
-    allowed: Vec<String>,
+    allowed: HashSet<String>,
     limit: usize,
     pending_line: BytesMut,
     event_lines: Vec<SseEventLine>,
@@ -1271,7 +1271,7 @@ struct SseToolsFilter {
 }
 
 impl SseToolsFilter {
-    fn new(allowed: Vec<String>, limit: usize) -> Self {
+    fn new(allowed: HashSet<String>, limit: usize) -> Self {
         Self {
             allowed,
             limit,
@@ -1460,7 +1460,7 @@ struct SseToolsFilterStream<S> {
 }
 
 impl<S> SseToolsFilterStream<S> {
-    fn new(inner: S, allowed: Vec<String>, limit: usize) -> Self {
+    fn new(inner: S, allowed: HashSet<String>, limit: usize) -> Self {
         Self {
             inner: Box::pin(inner),
             filter: SseToolsFilter::new(allowed, limit),
@@ -1515,8 +1515,8 @@ where
 }
 
 #[cfg(test)]
-fn filter_sse_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
-    let mut filter = SseToolsFilter::new(allowed.to_vec(), usize::MAX);
+fn filter_sse_tools_list(raw: &[u8], allowed: &HashSet<String>) -> Vec<u8> {
+    let mut filter = SseToolsFilter::new(allowed.clone(), usize::MAX);
     let _ = filter.push_chunk(Bytes::copy_from_slice(raw));
     let _ = filter.finish();
     let mut out = Vec::with_capacity(raw.len());

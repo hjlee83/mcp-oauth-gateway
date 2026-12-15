@@ -3,7 +3,7 @@
 //! Secrets (the OAuth client secret and each route's upstream credential) come only from the
 //! environment and are never printed: `Debug` redacts them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ pub struct Route {
     /// Fixed extra headers sent upstream (non-secret, from the route file).
     pub extra_headers: BTreeMap<String, String>,
     /// Optional whitelist of allowed MCP tool names for this route.
-    pub allowed_tools: Option<Vec<String>>,
+    pub allowed_tools: Option<HashSet<String>>,
 }
 
 impl Config {
@@ -157,7 +157,7 @@ pub fn parse_routes(
                 header: r.header,
                 value,
                 extra_headers: r.extra_headers,
-                allowed_tools: r.allowed_tools,
+                allowed_tools: r.allowed_tools.map(|v| v.into_iter().collect()),
             },
         );
     }
@@ -344,16 +344,46 @@ value_env = "STITCH_API_KEY"
         let gh = &c.routes["github"];
         assert_eq!(gh.header, "Authorization");
         assert_eq!(gh.value, "Bearer pat-value");
-        assert!(gh
-            .allowed_tools
-            .as_deref()
-            .unwrap()
-            .contains(&"list_issues".to_string()));
+        assert!(gh.allowed_tools.as_ref().unwrap().contains("list_issues"));
         let st = &c.routes["stitch"];
         assert_eq!(st.header, "X-Goog-Api-Key");
         assert_eq!(st.value, "stitch-value");
         assert!(!format!("{c:?}").contains("pat-value"));
         assert!(!format!("{c:?}").contains("stitch-value"));
+    }
+
+    #[test]
+    fn allowed_tools_handles_empty_duplicates_and_none() {
+        let routes_toml = r#"
+[routes.empty]
+upstream = "https://empty.example/mcp"
+header = "Authorization"
+value_env = "GITHUB_PAT"
+allowed_tools = []
+
+[routes.dups]
+upstream = "https://dups.example/mcp"
+header = "Authorization"
+value_env = "GITHUB_PAT"
+allowed_tools = ["list_issues", "get_commit", "list_issues", "get_commit"]
+
+[routes.passthrough]
+upstream = "https://pass.example/mcp"
+header = "Authorization"
+value_env = "GITHUB_PAT"
+"#;
+        let routes = parse_routes(routes_toml, &env(&[])).unwrap();
+
+        let empty = routes["empty"].allowed_tools.as_ref();
+        assert!(empty.is_some(), "empty allowlist must remain Some(empty)");
+        assert!(empty.unwrap().is_empty());
+
+        let dups = routes["dups"].allowed_tools.as_ref().unwrap();
+        assert_eq!(dups.len(), 2);
+        assert!(dups.contains("list_issues"));
+        assert!(dups.contains("get_commit"));
+
+        assert!(routes["passthrough"].allowed_tools.is_none());
     }
 
     #[test]

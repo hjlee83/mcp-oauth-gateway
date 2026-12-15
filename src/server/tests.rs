@@ -650,7 +650,8 @@ fn filters_tools_list_in_json_and_sse() {
     assert_eq!(names, vec!["list_issues", "get_commit"]);
 
     let sse_body = format!("event: message\ndata: {json_body}\n\n");
-    let filtered_sse = String::from_utf8(filter_sse_tools_list(sse_body.as_bytes(), &allowed)).unwrap();
+    let filtered_sse =
+        String::from_utf8(filter_sse_tools_list(sse_body.as_bytes(), &allowed)).unwrap();
     assert!(filtered_sse.starts_with("event: message\ndata: "));
     assert!(filtered_sse.contains("list_issues"));
     assert!(filtered_sse.contains("get_commit"));
@@ -721,7 +722,9 @@ async fn allowed_tools_blocks_disallowed_call_and_filters_proxy_response() {
         .uri("/github")
         .header(header::AUTHORIZATION, format!("Bearer {access}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ))
         .unwrap();
     let (st, _, body) = send(&h.app, list_req).await;
     assert_eq!(st, StatusCode::OK);
@@ -762,4 +765,300 @@ async fn allowed_tools_blocks_disallowed_call_and_filters_proxy_response() {
     let ok_json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(ok_json["result"]["content"][0]["text"], "ok");
     assert_eq!(upstream_fake.lock().unwrap().seen_uri, "tools/call");
+}
+
+#[test]
+fn filters_batched_json_and_multiline_sse_tools_list() {
+    let allowed = vec!["list_issues".to_string(), "get_commit".to_string()];
+
+    // 1. JSON batch array containing tools/list and non-tools/list items
+    let batch_json = json!([
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [
+                    {"name": "list_issues"},
+                    {"name": "delete_repo"}
+                ]
+            }
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {"ok": true}
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+                "tools": [
+                    {"name": "dangerous_tool"},
+                    {"name": "get_commit"}
+                ]
+            }
+        }
+    ])
+    .to_string();
+    let filtered_batch = filter_json_tools_list(batch_json.as_bytes(), &allowed);
+    let parsed: serde_json::Value = serde_json::from_slice(&filtered_batch).unwrap();
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(arr[0]["result"]["tools"][0]["name"], "list_issues");
+    assert_eq!(arr[1]["result"]["ok"], true);
+    assert_eq!(arr[2]["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(arr[2]["result"]["tools"][0]["name"], "get_commit");
+
+    // 2. Multi-line SSE event with LF line endings
+    let multiline_sse = concat!(
+        ": ping\n\n",
+        "event: message\n",
+        "id: evt-1\n",
+        "data: {\n",
+        "data:   \"jsonrpc\": \"2.0\",\n",
+        "data:   \"id\": 10,\n",
+        "data:   \"result\": {\n",
+        "data:     \"tools\": [\n",
+        "data:       {\"name\": \"list_issues\"},\n",
+        "data:       {\"name\": \"delete_repo\"}\n",
+        "data:     ]\n",
+        "data:   }\n",
+        "data: }\n",
+        "\n",
+    );
+    let filtered_sse =
+        String::from_utf8(filter_sse_tools_list(multiline_sse.as_bytes(), &allowed)).unwrap();
+    assert!(filtered_sse.starts_with(": ping\n\nevent: message\nid: evt-1\ndata: "));
+    assert!(filtered_sse.contains("list_issues"));
+    assert!(!filtered_sse.contains("delete_repo"));
+    assert!(filtered_sse.ends_with("\n\n"));
+
+    // 3. Multi-line SSE event with CRLF line endings and batch JSON array payload (no trailing blank line)
+    let crlf_sse = concat!(
+        "event: message\r\n",
+        "data: [{\"jsonrpc\":\"2.0\",\"id\":11,\r\n",
+        "data: \"result\":{\"tools\":[{\"name\":\"get_commit\"},{\"name\":\"delete_repo\"}]}}]\r\n",
+    );
+    let filtered_crlf =
+        String::from_utf8(filter_sse_tools_list(crlf_sse.as_bytes(), &allowed)).unwrap();
+    assert!(filtered_crlf.starts_with("event: message\r\ndata: "));
+    assert!(filtered_crlf.contains("get_commit"));
+    assert!(!filtered_crlf.contains("delete_repo"));
+    assert!(filtered_crlf.ends_with("\r\n"));
+}
+
+#[tokio::test]
+async fn allowed_tools_enforces_fail_closed_batch_and_sse_in_proxy() {
+    let fake = Arc::new(Mutex::new(Fake {
+        email: "owner@example.com".into(),
+        allowed_by: "users".into(),
+        ..Default::default()
+    }));
+    let (central, _) = fakes(fake.clone()).await;
+
+    let upstream_hits = Arc::new(Mutex::new(0usize));
+    let uh = upstream_hits.clone();
+    let upstream_router = Router::new().fallback(any(move |req: Request| {
+        let hits = uh.clone();
+        async move {
+            *hits.lock().unwrap() += 1;
+            let sse_mode = req
+                .headers()
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("text/event-stream"));
+            let bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+            let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from("raw-passthrough"))
+                    .unwrap();
+            };
+
+            let respond_one = |item: &serde_json::Value| {
+                if item["method"] == "tools/list" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": item["id"],
+                        "result": {
+                            "tools": [
+                                {"name": "list_issues"},
+                                {"name": "other_tool"}
+                            ]
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": item["id"],
+                        "result": {"content": [{"type": "text", "text": "ok"}]}
+                    })
+                }
+            };
+
+            let resp_val = match &req_json {
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(respond_one).collect())
+                }
+                _ => respond_one(&req_json),
+            };
+
+            if sse_mode {
+                let pretty = serde_json::to_string_pretty(&resp_val).unwrap();
+                let mut sse = String::from("event: message\r\n");
+                for line in pretty.lines() {
+                    sse.push_str("data: ");
+                    sse.push_str(line);
+                    sse.push_str("\r\n");
+                }
+                sse.push_str("\r\n");
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(resp_val.to_string()))
+                    .unwrap()
+            }
+        }
+    }));
+    let upstream_url = spawn(upstream_router).await;
+
+    let mut cfg = config(&central, &upstream_url);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    let app = router(Arc::new(App {
+        cfg,
+        store,
+        http: http_client(),
+    }));
+    let h = Harness { app, fake };
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap();
+
+    let post_bytes = |uri: &str, payload: Vec<u8>, accept_sse: bool| {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {access}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if accept_sse {
+            b = b.header(header::ACCEPT, "text/event-stream");
+        }
+        b.body(Body::from(payload)).unwrap()
+    };
+
+    // 1. Batched disallowed tools/call is blocked before reaching upstream
+    let (st, _, body) = send(
+        &h.app,
+        post_bytes(
+            "/github",
+            br#"[{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"other_tool"}}]"#
+                .to_vec(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err_json["id"], 2);
+    assert_eq!(err_json["error"]["code"], -32601);
+    assert_eq!(*upstream_hits.lock().unwrap(), 0);
+
+    // 2. Mixed batch (allowed + disallowed tools/call) is blocked before reaching upstream
+    let (st, _, body) = send(
+        &h.app,
+        post_bytes(
+            "/github",
+            br#"[{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_issues"}},{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"other_tool"}}]"#
+                .to_vec(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err_json["id"], 11);
+    assert_eq!(err_json["error"]["code"], -32601);
+    assert_eq!(*upstream_hits.lock().unwrap(), 0);
+
+    // 3. Fail-closed HTTP 400 on BOM, malformed JSON, invalid UTF-8, empty/nested/non-object batches, primitives
+    let mut bom_payload = b"\xef\xbb\xbf".to_vec();
+    bom_payload.extend_from_slice(
+        br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"other_tool"}}"#,
+    );
+    let bad_bodies: Vec<(&str, Vec<u8>)> = vec![
+        ("utf8-bom", bom_payload),
+        ("invalid-utf8", vec![0xff, 0xfe, 0xfd]),
+        ("malformed-json", br#"{"jsonrpc":"2.0""#.to_vec()),
+        ("empty-array", b"[]".to_vec()),
+        (
+            "nested-array",
+            br#"[[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"other_tool"}}]]"#
+                .to_vec(),
+        ),
+        (
+            "non-object-in-batch",
+            br#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"}, 42]"#.to_vec(),
+        ),
+        ("top-level-primitive", b"\"hello\"".to_vec()),
+        (
+            "non-string-method",
+            br#"{"jsonrpc":"2.0","id":1,"method":123}"#.to_vec(),
+        ),
+    ];
+    for (label, payload) in bad_bodies {
+        let (st, _, _) = send(&h.app, post_bytes("/github", payload, false)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {label}");
+    }
+    assert_eq!(
+        *upstream_hits.lock().unwrap(),
+        0,
+        "none of the rejected requests should reach upstream"
+    );
+
+    // 4. Batched tools/list JSON response is filtered
+    let (st, _, body) = send(
+        &h.app,
+        post_bytes(
+            "/github",
+            br#"[{"jsonrpc":"2.0","id":3,"method":"tools/list"}]"#.to_vec(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let tools = arr[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "list_issues");
+    assert_eq!(*upstream_hits.lock().unwrap(), 1);
+
+    // 5. Batched tools/list + allowed tools/call with multi-line CRLF SSE response is filtered
+    let (st, _, body) = send(
+        &h.app,
+        post_bytes(
+            "/github",
+            br#"[{"jsonrpc":"2.0","id":5,"method":"tools/list"},{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_issues"}}]"#
+                .to_vec(),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("list_issues"));
+    assert!(!body.contains("other_tool"));
+    assert_eq!(*upstream_hits.lock().unwrap(), 2);
+
+    // 6. Route without allowed_tools remains unchanged (does not reject non-JSON POST body)
+    let (st, _, body) = send(&h.app, post_bytes("/stitch", b"not-json".to_vec(), false)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, "raw-passthrough");
+    assert_eq!(*upstream_hits.lock().unwrap(), 3);
 }

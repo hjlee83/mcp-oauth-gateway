@@ -1130,3 +1130,93 @@ async fn healthz_does_not_rewrite_tokens_and_returns_503_when_read_only() {
         initial_inode
     );
 }
+
+#[tokio::test]
+async fn authorize_returns_503_with_retry_after_when_flows_are_full() {
+    use crate::store::MAX_FLOWS;
+
+    let h = harness().await;
+    let mut first_flow_id = String::new();
+    for i in 0..MAX_FLOWS {
+        let (st, headers, _) = send(&h.app, get_req(&authorize_uri(""))).await;
+        assert_eq!(st, StatusCode::FOUND, "flow {i} should be accepted");
+        if i == 0 {
+            first_flow_id = param(&location(&headers), "state");
+            assert!(!first_flow_id.is_empty());
+        }
+    }
+
+    // Next authorize request must be rejected with 503 Service Unavailable and Retry-After.
+    let (st, headers, _) = send(&h.app, get_req(&authorize_uri(""))).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("60")
+    );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // Consuming an existing flow via /oauth/callback frees one slot and preserves live flows.
+    let (st, headers, _) = send(
+        &h.app,
+        get_req(&format!(
+            "/oauth/callback?state={first_flow_id}&error=denied"
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FOUND);
+    assert_eq!(param(&location(&headers), "error"), "access_denied");
+
+    // One new authorize request now succeeds; the next hits capacity again.
+    let (st, _, _) = send(&h.app, get_req(&authorize_uri(""))).await;
+    assert_eq!(st, StatusCode::FOUND);
+    let (st, _, _) = send(&h.app, get_req(&authorize_uri(""))).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn callback_returns_temporarily_unavailable_when_codes_are_full() {
+    use crate::store::MAX_CODES;
+
+    let fake = Arc::new(Mutex::new(Fake {
+        email: "Owner@Example.com".into(),
+        allowed_by: "users".into(),
+        ..Fake::default()
+    }));
+    let (central, upstream) = fakes(fake.clone()).await;
+    let cfg = config(&central, &upstream);
+    let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    let expires_at = now_secs() + CODE_TTL;
+    for _ in 0..MAX_CODES {
+        assert!(
+            store
+                .put_code(Code {
+                    redirect_uri: REDIRECT.into(),
+                    code_challenge: None,
+                    resource: None,
+                    scope: String::new(),
+                    expires_at,
+                })
+                .is_some()
+        );
+    }
+    let h = Harness {
+        app: router(Arc::new(App {
+            cfg,
+            store,
+            http: http_client(),
+        })),
+        fake,
+    };
+
+    let back = login(&h, "").await;
+    assert!(back.as_str().starts_with(REDIRECT));
+    assert_eq!(param(&back, "error"), "temporarily_unavailable");
+    assert_eq!(param(&back, "state"), "st-1");
+}

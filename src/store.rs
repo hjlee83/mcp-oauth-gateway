@@ -2,7 +2,7 @@
 //! (mode 600, written atomically), so a copy of the file cannot be replayed. Login flows and
 //! authorization codes live in memory: they last minutes, and a restart only asks for a new login.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,8 @@ use crate::util::{random_token, sha256_hex};
 
 pub const FLOW_TTL: u64 = 10 * 60;
 pub const CODE_TTL: u64 = 2 * 60;
+pub const MAX_FLOWS: usize = 1024;
+pub const MAX_CODES: usize = 1024;
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,10 +131,83 @@ impl ProbeGuard<'_> {
     }
 }
 
+trait Expiring {
+    fn expires_at(&self) -> u64;
+}
+
+impl Expiring for Flow {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl Expiring for Code {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+/// Bounded map with a FIFO expiry queue so expiry cleanup runs in amortized O(1) time
+/// without scanning every live entry under the store mutex.
+struct BoundedMap<V> {
+    max_entries: usize,
+    entries: BTreeMap<String, V>,
+    expiries: VecDeque<(u64, String)>,
+}
+
+impl<V: Expiring> BoundedMap<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            entries: BTreeMap::new(),
+            expiries: VecDeque::new(),
+        }
+    }
+
+    fn purge_expired(&mut self, now: u64) {
+        while let Some(&(expires_at, ref key)) = self.expiries.front() {
+            let is_live_match = self
+                .entries
+                .get(key)
+                .is_some_and(|v| v.expires_at() == expires_at);
+            if !is_live_match {
+                // Stale queue entry already removed by `take` (or overwritten).
+                self.expiries.pop_front();
+            } else if expires_at <= now {
+                let (_, key) = self.expiries.pop_front().unwrap();
+                self.entries.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn insert(&mut self, key: String, value: V, now: u64) -> bool {
+        self.purge_expired(now);
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+            return false;
+        }
+        // Compact stale queue entries from `take` so repeated put+take churn behind an older
+        // live entry cannot grow `expiries` unboundedly (amortized O(1)).
+        if self.expiries.len() >= self.max_entries.saturating_mul(2) {
+            self.expiries
+                .retain(|(exp, k)| self.entries.get(k).is_some_and(|v| v.expires_at() == *exp));
+        }
+        let expires_at = value.expires_at();
+        self.entries.insert(key.clone(), value);
+        self.expiries.push_back((expires_at, key));
+        true
+    }
+
+    fn take(&mut self, key: &str, now: u64) -> Option<V> {
+        self.entries.remove(key).filter(|v| v.expires_at() > now)
+    }
+}
+
 struct Inner {
     persisted: Persisted,
-    flows: BTreeMap<String, Flow>,
-    codes: BTreeMap<String, Code>,
+    flows: BoundedMap<Flow>,
+    codes: BoundedMap<Code>,
 }
 
 impl Store {
@@ -156,8 +231,8 @@ impl Store {
             refresh_ttl: refresh_ttl.as_secs(),
             inner: Mutex::new(Inner {
                 persisted,
-                flows: BTreeMap::new(),
-                codes: BTreeMap::new(),
+                flows: BoundedMap::new(MAX_FLOWS),
+                codes: BoundedMap::new(MAX_CODES),
             }),
             health_ttl: HEALTH_CACHE_TTL,
             health: Mutex::new(HealthCache::default()),
@@ -232,36 +307,38 @@ impl Store {
             .to_path_buf()
     }
 
-    pub fn put_flow(&self, flow: Flow) -> String {
+    pub fn put_flow(&self, flow: Flow) -> Option<String> {
+        self.put_flow_at(flow, crate::util::now_secs())
+    }
+
+    fn put_flow_at(&self, flow: Flow, now: u64) -> Option<String> {
         let id = random_token(32);
         let mut inner = self.inner.lock().unwrap();
-        let now = crate::util::now_secs();
-        inner.flows.retain(|_, f| f.expires_at > now);
-        inner.flows.insert(id.clone(), flow);
-        id
+        inner.flows.insert(id.clone(), flow, now).then_some(id)
     }
 
     pub fn take_flow(&self, id: &str, now: u64) -> Option<Flow> {
         let mut inner = self.inner.lock().unwrap();
-        inner.flows.remove(id).filter(|f| f.expires_at > now)
+        inner.flows.take(id, now)
     }
 
-    pub fn put_code(&self, code: Code) -> String {
+    pub fn put_code(&self, code: Code) -> Option<String> {
+        self.put_code_at(code, crate::util::now_secs())
+    }
+
+    fn put_code_at(&self, code: Code, now: u64) -> Option<String> {
         let raw = random_token(32);
         let mut inner = self.inner.lock().unwrap();
-        let now = crate::util::now_secs();
-        inner.codes.retain(|_, c| c.expires_at > now);
-        inner.codes.insert(sha256_hex(&raw), code);
-        raw
+        inner
+            .codes
+            .insert(sha256_hex(&raw), code, now)
+            .then_some(raw)
     }
 
     /// Codes are single use: the lookup removes it whether or not the caller then accepts it.
     pub fn take_code(&self, raw: &str, now: u64) -> Option<Code> {
         let mut inner = self.inner.lock().unwrap();
-        inner
-            .codes
-            .remove(&sha256_hex(raw))
-            .filter(|c| c.expires_at > now)
+        inner.codes.take(&sha256_hex(raw), now)
     }
 
     /// Issues a new access and refresh token pair in a new family.
@@ -501,10 +578,10 @@ mod tests {
             scope: "".into(),
             expires_at: now + CODE_TTL,
         };
-        let raw = s.put_code(code.clone());
+        let raw = s.put_code(code.clone()).unwrap();
         assert!(s.take_code(&raw, now).is_some());
         assert!(s.take_code(&raw, now).is_none());
-        let raw = s.put_code(code);
+        let raw = s.put_code(code).unwrap();
         assert!(s.take_code(&raw, now + CODE_TTL).is_none());
 
         let flow = Flow {
@@ -516,9 +593,101 @@ mod tests {
             central_verifier: random_token(32),
             expires_at: now + FLOW_TTL,
         };
-        let id = s.put_flow(flow);
+        let id = s.put_flow(flow).unwrap();
         assert!(s.take_flow(&id, now).is_some());
         assert!(s.take_flow(&id, now).is_none());
+    }
+
+    #[test]
+    fn flows_enforce_capacity_expire_in_order_and_bound_stale_queue() {
+        let s = store(&temp_dir());
+        let make_flow = |expires_at| Flow {
+            redirect_uri: "https://c.example/cb".into(),
+            state: "s".into(),
+            code_challenge: None,
+            resource: None,
+            scope: "".into(),
+            central_verifier: "v".into(),
+            expires_at,
+        };
+
+        // Fill half at t=1000 (expires at 1000 + FLOW_TTL) and half at t=1100.
+        let half = MAX_FLOWS / 2;
+        let mut first_half = Vec::with_capacity(half);
+        for _ in 0..half {
+            first_half.push(s.put_flow_at(make_flow(1000 + FLOW_TTL), 1000).unwrap());
+        }
+        let mut second_half = Vec::with_capacity(MAX_FLOWS - half);
+        for _ in half..MAX_FLOWS {
+            second_half.push(s.put_flow_at(make_flow(1100 + FLOW_TTL), 1100).unwrap());
+        }
+
+        // At capacity: new flow is rejected and map size never exceeds MAX_FLOWS.
+        assert!(s.put_flow_at(make_flow(1200 + FLOW_TTL), 1200).is_none());
+        assert_eq!(s.inner.lock().unwrap().flows.entries.len(), MAX_FLOWS);
+
+        // Consuming one flow frees a slot; its stale queue entry must not block insertion or
+        // corrupt other live entries.
+        assert!(s.take_flow(&first_half[0], 1200).is_some());
+        let replacement = s.put_flow_at(make_flow(1200 + FLOW_TTL), 1200).unwrap();
+        assert!(s.put_flow_at(make_flow(1200 + FLOW_TTL), 1200).is_none());
+
+        // Once the first half expires at 1000 + FLOW_TTL, only those entries are purged.
+        let t_expire_first = 1000 + FLOW_TTL;
+        let after_partial = s
+            .put_flow_at(make_flow(t_expire_first + FLOW_TTL), t_expire_first)
+            .unwrap();
+        assert_eq!(
+            s.inner.lock().unwrap().flows.entries.len(),
+            (MAX_FLOWS - half) + 2
+        );
+        // Second half and replacement are still live.
+        assert!(s.take_flow(&second_half[0], t_expire_first).is_some());
+        assert!(s.take_flow(&replacement, t_expire_first).is_some());
+        assert!(s.take_flow(&after_partial, t_expire_first).is_some());
+
+        // Churn put_flow + take_flow behind an older live entry: expiry queue stays bounded.
+        let t_churn = t_expire_first + 10;
+        for _ in 0..(MAX_FLOWS * 3) {
+            let id = s
+                .put_flow_at(make_flow(t_churn + FLOW_TTL), t_churn)
+                .unwrap();
+            assert!(s.take_flow(&id, t_churn).is_some());
+        }
+        assert!(s.inner.lock().unwrap().flows.expiries.len() <= MAX_FLOWS * 2);
+    }
+
+    #[test]
+    fn codes_enforce_capacity_and_expire_in_order() {
+        let s = store(&temp_dir());
+        let make_code = |expires_at| Code {
+            redirect_uri: "https://c.example/cb".into(),
+            code_challenge: None,
+            resource: None,
+            scope: "".into(),
+            expires_at,
+        };
+
+        let mut issued = Vec::with_capacity(MAX_CODES);
+        for _ in 0..MAX_CODES {
+            issued.push(s.put_code_at(make_code(2000 + CODE_TTL), 2000).unwrap());
+        }
+        assert!(s.put_code_at(make_code(2050 + CODE_TTL), 2050).is_none());
+        assert_eq!(s.inner.lock().unwrap().codes.entries.len(), MAX_CODES);
+
+        // Taking one code frees a slot immediately.
+        assert!(s.take_code(&issued[0], 2050).is_some());
+        let extra = s.put_code_at(make_code(2050 + CODE_TTL), 2050).unwrap();
+        assert!(s.put_code_at(make_code(2050 + CODE_TTL), 2050).is_none());
+
+        // After the original batch expires, slots are reclaimed while the newer code stays live.
+        let t_after = 2000 + CODE_TTL;
+        let fresh = s
+            .put_code_at(make_code(t_after + CODE_TTL), t_after)
+            .unwrap();
+        assert_eq!(s.inner.lock().unwrap().codes.entries.len(), 2);
+        assert!(s.take_code(&extra, t_after).is_some());
+        assert!(s.take_code(&fresh, t_after).is_some());
     }
 
     #[test]

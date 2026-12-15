@@ -34,7 +34,8 @@ pub struct Config {
 
 #[derive(Clone)]
 pub struct Route {
-    pub upstream: String,
+    pub upstream: Url,
+    pub upstream_origin: url::Origin,
     /// The credential header the gateway adds, for example `Authorization`.
     pub header: String,
     /// Full header value, prefix included (`Bearer <PAT>`).
@@ -124,9 +125,11 @@ pub fn parse_routes(
                 "route {name:?}: use lowercase letters, digits, and '-'"
             ));
         }
-        if let Err(e) = validate_upstream_url(&r.upstream) {
-            return err(format!("route {name:?} upstream: {e}"));
-        }
+        let upstream = match validate_upstream_url(&r.upstream) {
+            Ok(u) => u,
+            Err(e) => return err(format!("route {name:?} upstream: {e}")),
+        };
+        let upstream_origin = upstream.origin();
         if !valid_header_name(&r.header) {
             return err(format!("route {name:?}: invalid header name"));
         }
@@ -149,7 +152,8 @@ pub fn parse_routes(
         out.insert(
             name,
             Route {
-                upstream: r.upstream,
+                upstream,
+                upstream_origin,
                 header: r.header,
                 value,
                 extra_headers: r.extra_headers,
@@ -239,7 +243,7 @@ fn list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn validate_upstream_url(raw: &str) -> Result<(), String> {
+fn validate_upstream_url(raw: &str) -> Result<Url, String> {
     let u = Url::parse(raw).map_err(|e| e.to_string())?;
     let host = u.host_str().unwrap_or("");
     let is_internal = host
@@ -255,7 +259,7 @@ fn validate_upstream_url(raw: &str) -> Result<(), String> {
     if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
         return Err("must not carry credentials or a fragment".into());
     }
-    Ok(())
+    Ok(u)
 }
 
 fn validate_https_url(raw: &str) -> Result<(), String> {

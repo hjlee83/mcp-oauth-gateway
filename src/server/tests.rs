@@ -101,24 +101,34 @@ async fn fakes(fake: Arc<Mutex<Fake>>) -> (String, String) {
     (spawn(central).await, spawn(upstream).await)
 }
 
+fn route_with_upstream(upstream: &str) -> Route {
+    let upstream = Url::parse(upstream).unwrap();
+    let upstream_origin = upstream.origin();
+    Route {
+        upstream,
+        upstream_origin,
+        header: "Authorization".into(),
+        value: "Bearer pat-value".into(),
+        extra_headers: BTreeMap::new(),
+        allowed_tools: None,
+    }
+}
+
 fn config(central: &str, upstream: &str) -> Config {
     let mut routes = BTreeMap::new();
     routes.insert(
         "github".to_string(),
-        Route {
-            upstream: format!("{upstream}/mcp/"),
-            header: "Authorization".into(),
-            value: "Bearer pat-value".into(),
-            extra_headers: BTreeMap::new(),
-            allowed_tools: None,
-        },
+        route_with_upstream(&format!("{upstream}/mcp/")),
     );
     let mut extra = BTreeMap::new();
     extra.insert("X-Fixed".to_string(), "1".to_string());
+    let stitch_upstream = Url::parse(&format!("{upstream}/stitch")).unwrap();
+    let stitch_origin = stitch_upstream.origin();
     routes.insert(
         "stitch".to_string(),
         Route {
-            upstream: format!("{upstream}/stitch"),
+            upstream: stitch_upstream,
+            upstream_origin: stitch_origin,
             header: "X-Goog-Api-Key".into(),
             value: "stitch-value".into(),
             extra_headers: extra,
@@ -352,11 +362,67 @@ async fn proxy_refuses_paths_that_leave_the_route() {
         let (status, _, _) = send(&h.app, bearer(path, access)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
     }
-    assert!(upstream_target("https://u.example/mcp/", "", None).is_some());
+    let route = route_with_upstream("https://u.example/mcp/");
     assert_eq!(
-        upstream_target("https://u.example/mcp/", "/a", Some("q=1")).as_deref(),
+        upstream_target(&route, "", None).as_ref().map(Url::as_str),
+        Some("https://u.example/mcp/")
+    );
+    assert_eq!(
+        upstream_target(&route, "/", None).as_ref().map(Url::as_str),
+        Some("https://u.example/mcp/")
+    );
+    assert_eq!(
+        upstream_target(&route, "", Some(""))
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://u.example/mcp/")
+    );
+    assert_eq!(
+        upstream_target(&route, "/", Some(""))
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://u.example/mcp/")
+    );
+    assert_eq!(
+        upstream_target(&route, "", Some("a=1"))
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://u.example/mcp/?a=1")
+    );
+    assert_eq!(
+        upstream_target(&route, "/a", Some("q=1"))
+            .as_ref()
+            .map(Url::as_str),
         Some("https://u.example/mcp/a?q=1")
     );
+    assert_eq!(
+        upstream_target(&route, "/a", Some(""))
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://u.example/mcp/a")
+    );
+
+    let no_slash_route = route_with_upstream("https://u.example/stitch");
+    assert_eq!(
+        upstream_target(&no_slash_route, "", None)
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://u.example/stitch")
+    );
+    assert_eq!(
+        upstream_target(&no_slash_route, "/", Some(""))
+            .as_ref()
+            .map(Url::as_str),
+        Some("https://u.example/stitch")
+    );
+
+    let root_route = route_with_upstream("https://u.example");
+    assert_eq!(upstream_target(&root_route, "@evil.example", None), None);
+    assert_eq!(
+        upstream_target(&root_route, "@evil.example", Some("a=1")),
+        None
+    );
+    assert_eq!(upstream_target(&route, "\\x", None), None);
 }
 
 #[tokio::test]

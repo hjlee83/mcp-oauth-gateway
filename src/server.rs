@@ -24,7 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::json;
 use url::{Url, form_urlencoded};
 
-use crate::config::Config;
+use crate::config::{Config, Route};
 use crate::store::{CODE_TTL, Code, FLOW_TTL, Flow, Issued, Store, StoreError};
 use crate::util::{ct_eq, loggable, now_secs, pkce_challenge, random_token, valid_pkce_value};
 
@@ -599,8 +599,8 @@ fn unauthorized(app: &App, route: &str, presented: bool) -> Response {
     r
 }
 
-/// `upstream` plus the request path below the route, or `None` when the path tries to leave it.
-fn upstream_target(upstream: &str, rest: &str, query: Option<&str>) -> Option<String> {
+/// `route.upstream` plus the request path below the route, or `None` when the path tries to leave it.
+fn upstream_target(route: &Route, rest: &str, query: Option<&str>) -> Option<Url> {
     if rest.contains('\\')
         || rest.split('/').any(|seg| {
             let s = seg.to_ascii_lowercase();
@@ -609,18 +609,24 @@ fn upstream_target(upstream: &str, rest: &str, query: Option<&str>) -> Option<St
     {
         return None;
     }
-    let mut target = if rest.is_empty() || rest == "/" {
+    let query = query.filter(|q| !q.is_empty());
+    let is_root = rest.is_empty() || rest == "/";
+    if is_root && query.is_none() {
+        return Some(route.upstream.clone());
+    }
+    let upstream = route.upstream.as_str();
+    let mut target = if is_root {
         upstream.to_string()
     } else {
         format!("{}{rest}", upstream.trim_end_matches('/'))
     };
-    if let Some(q) = query.filter(|q| !q.is_empty()) {
+    if let Some(q) = query {
         target.push('?');
         target.push_str(q);
     }
     // Defense in depth: the parsed target must still be on the upstream host.
-    let (t, u) = (Url::parse(&target).ok()?, Url::parse(upstream).ok()?);
-    (t.origin() == u.origin()).then_some(target)
+    let t = Url::parse(&target).ok()?;
+    (t.origin() == route.upstream_origin).then_some(t)
 }
 
 async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -665,7 +671,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let rest = &path[1 + name.len()..];
-    let Some(target) = upstream_target(&route.upstream, rest, req.uri().query()) else {
+    let Some(target) = upstream_target(route, rest, req.uri().query()) else {
         return text(StatusCode::BAD_REQUEST, "invalid path");
     };
 
@@ -706,7 +712,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             }
         }
     }
-    let mut out = app.http.request(method.clone(), &target);
+    let mut out = app.http.request(method.clone(), target);
     for name in FORWARD_REQUEST {
         if let Some(v) = parts.headers.get(*name) {
             out = out.header(*name, v.clone());

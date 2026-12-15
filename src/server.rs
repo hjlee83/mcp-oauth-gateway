@@ -143,7 +143,7 @@ fn single<'a>(pairs: &'a [(String, String)], key: &str) -> Result<&'a str, ()> {
 // ---- metadata ----
 
 async fn health(State(app): State<Arc<App>>) -> Response {
-    if app.store.writable() {
+    if app.store.writable().await {
         text(StatusCode::OK, "ok")
     } else {
         text(StatusCode::SERVICE_UNAVAILABLE, "store unavailable")

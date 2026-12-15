@@ -1062,3 +1062,71 @@ async fn allowed_tools_enforces_fail_closed_batch_and_sse_in_proxy() {
     assert_eq!(body, "raw-passthrough");
     assert_eq!(*upstream_hits.lock().unwrap(), 3);
 }
+
+#[tokio::test]
+async fn healthz_does_not_rewrite_tokens_and_returns_503_when_read_only() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let fake = Arc::new(Mutex::new(Fake::default()));
+    let (central, upstream) = fakes(fake).await;
+    let cfg = config(&central, &upstream);
+    let data_dir = cfg.data_dir.clone();
+    let mut store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    store.set_health_ttl(Duration::from_millis(50));
+    let app = router(Arc::new(App {
+        cfg,
+        store,
+        http: http_client(),
+    }));
+
+    let tokens_path = format!("{data_dir}/tokens.json");
+    let initial_inode = std::fs::metadata(&tokens_path).unwrap().ino();
+
+    // Repeated and concurrent /healthz requests all return 200 OK without rewriting tokens.json.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            send(&app, get_req("/healthz")).await
+        }));
+    }
+    for h in handles {
+        let (st, _, body) = h.await.unwrap();
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, "ok\n");
+    }
+    assert_eq!(
+        std::fs::metadata(&tokens_path).unwrap().ino(),
+        initial_inode,
+        "tokens.json inode must not change on /healthz"
+    );
+
+    // Wait for TTL expiry and hit /healthz again — still no tokens.json rewrite.
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let (st, _, body) = send(&app, get_req("/healthz")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, "ok\n");
+    assert_eq!(
+        std::fs::metadata(&tokens_path).unwrap().ino(),
+        initial_inode
+    );
+
+    // Make data_dir read-only; once TTL expires, /healthz returns 503 Service Unavailable.
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let (st, _, body) = send(&app, get_req("/healthz")).await;
+    // Restore permissions before asserting so cleanup always succeeds.
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, "store unavailable\n");
+
+    // Once writable again and TTL expires, /healthz recovers to 200 OK.
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let (st, _, body) = send(&app, get_req("/healthz")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, "ok\n");
+    assert_eq!(
+        std::fs::metadata(&tokens_path).unwrap().ino(),
+        initial_inode
+    );
+}

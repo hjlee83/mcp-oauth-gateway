@@ -542,7 +542,7 @@ async fn token(State(app): State<Arc<App>>, req: Request) -> Response {
             {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_target");
             }
-            match app.store.issue(c.resource, c.scope, now) {
+            match app.store.issue(c.resource, c.scope, now).await {
                 Ok(t) => {
                     eprintln!("token: issued a new token family");
                     issued_response(&app, t)
@@ -554,7 +554,7 @@ async fn token(State(app): State<Arc<App>>, req: Request) -> Response {
             let Ok(refresh) = get("refresh_token") else {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
             };
-            match app.store.refresh(refresh, now) {
+            match app.store.refresh(refresh, now).await {
                 Ok(t) => issued_response(&app, t),
                 Err(e) => store_failure(e),
             }
@@ -574,7 +574,7 @@ async fn revoke(State(app): State<Arc<App>>, req: Request) -> Response {
     let Ok(token) = single(&form, "token") else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    match app.store.revoke(token, now_secs()) {
+    match app.store.revoke(token, now_secs()).await {
         Ok(()) => text(StatusCode::OK, ""),
         Err(e) => store_failure(e),
     }

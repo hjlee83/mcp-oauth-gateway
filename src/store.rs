@@ -51,7 +51,7 @@ struct Persisted {
 pub struct Flow {
     pub redirect_uri: String,
     pub state: String,
-    pub code_challenge: Option<String>,
+    pub code_challenge: String,
     pub resource: Option<String>,
     pub scope: String,
     pub central_verifier: String,
@@ -62,7 +62,7 @@ pub struct Flow {
 #[derive(Clone, Debug)]
 pub struct Code {
     pub redirect_uri: String,
-    pub code_challenge: Option<String>,
+    pub code_challenge: String,
     pub resource: Option<String>,
     pub scope: String,
     pub expires_at: u64,
@@ -573,7 +573,7 @@ mod tests {
         let now = crate::util::now_secs();
         let code = Code {
             redirect_uri: "https://c.example/cb".into(),
-            code_challenge: None,
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
             resource: None,
             scope: "".into(),
             expires_at: now + CODE_TTL,
@@ -587,7 +587,7 @@ mod tests {
         let flow = Flow {
             redirect_uri: "https://c.example/cb".into(),
             state: "s".into(),
-            code_challenge: None,
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
             resource: None,
             scope: "".into(),
             central_verifier: random_token(32),
@@ -604,7 +604,7 @@ mod tests {
         let make_flow = |expires_at| Flow {
             redirect_uri: "https://c.example/cb".into(),
             state: "s".into(),
-            code_challenge: None,
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
             resource: None,
             scope: "".into(),
             central_verifier: "v".into(),
@@ -662,7 +662,7 @@ mod tests {
         let s = store(&temp_dir());
         let make_code = |expires_at| Code {
             redirect_uri: "https://c.example/cb".into(),
-            code_challenge: None,
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
             resource: None,
             scope: "".into(),
             expires_at,

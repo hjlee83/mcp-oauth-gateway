@@ -500,6 +500,163 @@ async fn authorize_refuses_unknown_redirects_and_clients_without_redirecting() {
 }
 
 #[tokio::test]
+async fn authorize_requires_valid_s256_pkce() {
+    let h = harness().await;
+    let redirect = form_urlencoded::byte_serialize(REDIRECT.as_bytes()).collect::<String>();
+    let challenge = pkce_challenge(VERIFIER);
+    let base = format!(
+        "/oauth/authorize?response_type=code&client_id=gemini&redirect_uri={redirect}&state=pkce-st"
+    );
+
+    let invalid_cases = [
+        ("omitted challenge and method", base.clone()),
+        (
+            "omitted challenge with S256",
+            format!("{base}&code_challenge_method=S256"),
+        ),
+        (
+            "empty challenge with S256",
+            format!("{base}&code_challenge=&code_challenge_method=S256"),
+        ),
+        (
+            "valid challenge without method",
+            format!("{base}&code_challenge={challenge}"),
+        ),
+        (
+            "valid challenge with empty method",
+            format!("{base}&code_challenge={challenge}&code_challenge_method="),
+        ),
+        (
+            "invalid short challenge with S256",
+            format!("{base}&code_challenge=too-short&code_challenge_method=S256"),
+        ),
+        (
+            "repeated code_challenge",
+            format!(
+                "{base}&code_challenge={challenge}&code_challenge={challenge}&code_challenge_method=S256"
+            ),
+        ),
+        (
+            "repeated code_challenge_method",
+            format!(
+                "{base}&code_challenge={challenge}&code_challenge_method=S256&code_challenge_method=S256"
+            ),
+        ),
+    ];
+
+    for (label, uri) in invalid_cases {
+        let (status, headers, _) = send(&h.app, get_req(&uri)).await;
+        assert_eq!(status, StatusCode::FOUND, "{label}");
+        let loc = location(&headers);
+        assert!(loc.as_str().starts_with(REDIRECT), "{label}: {loc}");
+        assert_eq!(param(&loc, "error"), "invalid_request", "{label}");
+        assert_eq!(param(&loc, "state"), "pkce-st", "{label}");
+    }
+}
+
+#[tokio::test]
+async fn token_endpoint_rejects_missing_or_invalid_code_verifier_and_consumes_code() {
+    let h = harness().await;
+
+    // 1. Omitted code_verifier is rejected with invalid_grant and consumes the code.
+    let code = param(&login(&h, "").await, "code");
+    let (status, _, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            Some(("gemini", SECRET)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("invalid_grant"), "{body}");
+
+    let (status, _, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            Some(("gemini", SECRET)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("invalid_grant"),
+        "code must be consumed: {body}"
+    );
+
+    // 2. Empty code_verifier is rejected with invalid_grant and consumes the code.
+    let code = param(&login(&h, "").await, "code");
+    let (status, _, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            Some(("gemini", SECRET)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", ""),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("invalid_grant"), "{body}");
+
+    let (status, _, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            Some(("gemini", SECRET)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("invalid_grant"),
+        "code must be consumed: {body}"
+    );
+
+    // 3. Repeated code_verifier is rejected with invalid_request.
+    let code = param(&login(&h, "").await, "code");
+    let (status, _, body) = send(
+        &h.app,
+        form_req(
+            "/oauth/token",
+            Some(("gemini", SECRET)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+                ("code_verifier", VERIFIER),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("invalid_request"), "{body}");
+}
+
+#[tokio::test]
 async fn only_the_allowed_owner_gets_a_code() {
     let h = harness().await;
     h.fake.lock().unwrap().email = "someone@example.com".into();
@@ -1198,7 +1355,7 @@ async fn callback_returns_temporarily_unavailable_when_codes_are_full() {
             store
                 .put_code(Code {
                     redirect_uri: REDIRECT.into(),
-                    code_challenge: None,
+                    code_challenge: pkce_challenge(VERIFIER),
                     resource: None,
                     scope: String::new(),
                     expires_at,

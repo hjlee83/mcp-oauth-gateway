@@ -846,9 +846,13 @@ async fn metadata_documents() {
     assert_eq!(send(&h.app, get_req("/healthz")).await.0, StatusCode::OK);
 }
 
+fn allowed_set(names: &[&str]) -> HashSet<String> {
+    names.iter().map(|s| (*s).to_string()).collect()
+}
+
 #[test]
 fn filters_tools_list_in_json_and_sse() {
-    let allowed = vec!["list_issues".to_string(), "get_commit".to_string()];
+    let allowed = allowed_set(&["list_issues", "get_commit"]);
 
     let json_body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -928,7 +932,7 @@ async fn allowed_tools_blocks_disallowed_call_and_filters_proxy_response() {
     let upstream_url = spawn(upstream_router).await;
 
     let mut cfg = config(&central, &upstream_url);
-    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(allowed_set(&["list_issues"]));
     let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
     let app = router(Arc::new(App {
         cfg,
@@ -992,7 +996,7 @@ async fn allowed_tools_blocks_disallowed_call_and_filters_proxy_response() {
 
 #[test]
 fn filters_batched_json_and_multiline_sse_tools_list() {
-    let allowed = vec!["list_issues".to_string(), "get_commit".to_string()];
+    let allowed = allowed_set(&["list_issues", "get_commit"]);
 
     // 1. JSON batch array containing tools/list and non-tools/list items
     let batch_json = json!([
@@ -1154,7 +1158,7 @@ async fn allowed_tools_enforces_fail_closed_batch_and_sse_in_proxy() {
     let upstream_url = spawn(upstream_router).await;
 
     let mut cfg = config(&central, &upstream_url);
-    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(allowed_set(&["list_issues"]));
     let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
     let app = router(Arc::new(App {
         cfg,
@@ -1459,7 +1463,7 @@ fn large_nested_arguments(items: usize) -> String {
 
 #[test]
 fn check_allowed_tools_request_handles_large_args_ids_and_malformed_params() {
-    let allowed = vec!["list_issues".to_string()];
+    let allowed = allowed_set(&["list_issues"]);
     let big_args = large_nested_arguments(4_000);
 
     // Allowed tools/call with large nested params.arguments
@@ -1616,7 +1620,7 @@ async fn allowed_tools_proxy_handles_large_args_ids_and_malformed_params() {
     let upstream_url = spawn(upstream_router).await;
 
     let mut cfg = config(&central, &upstream_url);
-    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(allowed_set(&["list_issues"]));
     let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
     let app = router(Arc::new(App {
         cfg,
@@ -1702,7 +1706,7 @@ async fn allowed_tools_proxy_handles_large_args_ids_and_malformed_params() {
 
 #[test]
 fn sse_tools_filter_handles_chunk_splits_utf8_crlf_and_passthrough() {
-    let allowed = vec!["list_issues".to_string()];
+    let allowed = allowed_set(&["list_issues"]);
 
     // Build an SSE stream exercising:
     // - leading comment + invalid UTF-8 comment line
@@ -1771,7 +1775,7 @@ fn sse_tools_filter_handles_chunk_splits_utf8_crlf_and_passthrough() {
 
 #[test]
 fn sse_tools_filter_enforces_line_and_event_buffer_limits() {
-    let allowed = vec!["list_issues".to_string()];
+    let allowed = allowed_set(&["list_issues"]);
 
     // 1. Single line exceeding limit without newline aborts immediately.
     let mut f = SseToolsFilter::new(allowed.clone(), 32);
@@ -1851,7 +1855,7 @@ async fn sse_tools_list_streams_incrementally_before_upstream_eof() {
     let upstream_url = spawn(upstream_router).await;
 
     let mut cfg = config(&central, &upstream_url);
-    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(allowed_set(&["list_issues"]));
     let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
     let app = router(Arc::new(App {
         cfg,
@@ -1972,7 +1976,7 @@ async fn tools_list_response_limits_enforce_502_on_json_and_abort_sse_stream() {
     let upstream_url = spawn(upstream_router).await;
 
     let mut cfg = config(&central, &upstream_url);
-    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(allowed_set(&["list_issues"]));
     let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
     let app = router(Arc::new(App {
         cfg,
@@ -2027,5 +2031,172 @@ async fn tools_list_response_limits_enforce_502_on_json_and_abort_sse_stream() {
     assert!(
         body_res.is_err(),
         "oversized SSE line must abort the stream with an error"
+    );
+}
+
+#[tokio::test]
+async fn empty_allowlist_blocks_all_calls_and_filters_to_empty_while_none_passes_through() {
+    let fake = Arc::new(Mutex::new(Fake {
+        email: "owner@example.com".into(),
+        allowed_by: "users".into(),
+        ..Default::default()
+    }));
+    let (central, _) = fakes(fake.clone()).await;
+
+    let upstream_hits = Arc::new(Mutex::new(0usize));
+    let uh = upstream_hits.clone();
+    let upstream_router = Router::new().fallback(any(move |req: Request| {
+        let hits = uh.clone();
+        async move {
+            *hits.lock().unwrap() += 1;
+            let bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+            let req_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let body = if req_json["method"] == "tools/list" {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_json["id"],
+                    "result": {
+                        "tools": [
+                            {"name": "list_issues"},
+                            {"name": "delete_repo"}
+                        ]
+                    }
+                })
+                .to_string()
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_json["id"],
+                    "result": {"ok": true}
+                })
+                .to_string()
+            };
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        }
+    }));
+    let upstream_url = spawn(upstream_router).await;
+
+    let mut cfg = config(&central, &upstream_url);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(HashSet::new());
+    cfg.routes.get_mut("stitch").unwrap().allowed_tools = None;
+    let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    let app = router(Arc::new(App {
+        cfg,
+        store,
+        http: http_client(),
+    }));
+    let h = Harness { app, fake };
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap();
+
+    let post_rpc = |uri: &str, body: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {access}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    // 1. Empty allowlist blocks tools/call before reaching upstream.
+    let (st, _, body) = send(
+        &h.app,
+        post_rpc(
+            "/github",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_issues"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err["error"]["code"], -32601);
+    assert_eq!(*upstream_hits.lock().unwrap(), 0);
+
+    // 2. Empty allowlist filters tools/list to an empty array (JSON and SSE).
+    let (st, _, body) = send(
+        &h.app,
+        post_rpc(
+            "/github",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(list["result"]["tools"].as_array().unwrap().is_empty());
+    assert_eq!(*upstream_hits.lock().unwrap(), 1);
+
+    let sse = concat!(
+        "event: message\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"list_issues\"}]}}\n\n",
+    );
+    let filtered_sse =
+        String::from_utf8(filter_sse_tools_list(sse.as_bytes(), &HashSet::new())).unwrap();
+    assert!(filtered_sse.contains(r#""tools":[]"#));
+
+    // 3. Route with allowed_tools = None passes through both tools/call and tools/list unfiltered.
+    let (st, _, body) = send(
+        &h.app,
+        post_rpc(
+            "/stitch",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delete_repo"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ok: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ok["result"]["ok"], true);
+
+    let (st, _, body) = send(
+        &h.app,
+        post_rpc(
+            "/stitch",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(*upstream_hits.lock().unwrap(), 3);
+}
+
+#[test]
+fn filter_tools_value_preserves_order_on_large_catalog() {
+    let tools: Vec<serde_json::Value> = (0..2_000)
+        .map(|i| json!({"name": format!("tool_{i:04}"), "description": "desc"}))
+        .collect();
+    let allowed: HashSet<String> = (0..2_000)
+        .step_by(4)
+        .map(|i| format!("tool_{i:04}"))
+        .collect();
+    assert_eq!(allowed.len(), 500);
+
+    let mut payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": { "tools": tools }
+    });
+    assert!(filter_tools_value(&mut payload, &allowed));
+
+    let kept: Vec<&str> = payload["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let expected: Vec<String> = (0..2_000)
+        .step_by(4)
+        .map(|i| format!("tool_{i:04}"))
+        .collect();
+    assert_eq!(kept.len(), 500);
+    assert_eq!(
+        kept,
+        expected.iter().map(String::as_str).collect::<Vec<_>>()
     );
 }

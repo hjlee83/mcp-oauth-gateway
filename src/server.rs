@@ -261,13 +261,10 @@ async fn authorize(State(app): State<Arc<App>>, req: Request) -> Response {
     if state_ok.len() > 1024 || scope.len() > 512 {
         return back("invalid_request");
     }
-    let code_challenge = if challenge.is_empty() {
-        None
-    } else if method == "S256" && valid_pkce_value(challenge) {
-        Some(challenge.to_string())
-    } else {
+    if method != "S256" || !valid_pkce_value(challenge) {
         return back("invalid_request");
-    };
+    }
+    let code_challenge = challenge.to_string();
     let Ok(resource) = parse_resource(cfg, resource) else {
         return back("invalid_target");
     };
@@ -529,9 +526,7 @@ async fn token(State(app): State<Arc<App>>, req: Request) -> Response {
             if c.redirect_uri != redirect_uri {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
             }
-            if let Some(challenge) = &c.code_challenge
-                && (!valid_pkce_value(verifier) || !ct_eq(&pkce_challenge(verifier), challenge))
-            {
+            if !valid_pkce_value(verifier) || !ct_eq(&pkce_challenge(verifier), &c.code_challenge) {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
             }
             if !resource.is_empty() && parse_resource(&app.cfg, resource) != Ok(c.resource.clone())

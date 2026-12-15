@@ -659,41 +659,34 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
     };
     let mut filter_tools_list = false;
-    if let Some(allowed) = route.allowed_tools.as_deref() {
-        if method == Method::POST && !body.is_empty() {
-            if let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(&body) {
-                let rpc_method = req_json.get("method").and_then(|m| m.as_str());
-                if rpc_method == Some("tools/call") {
-                    let tool_name = req_json
-                        .get("params")
-                        .and_then(|p| p.get("name"))
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("");
-                    if !allowed.iter().any(|a| a == tool_name) {
-                        let id = req_json
-                            .get("id")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null);
-                        let payload = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": -32601,
-                                "message": "Tool not allowed by gateway"
-                            }
-                        })
-                        .to_string();
-                        return Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, "application/json")
-                            .body(Body::from(payload))
-                            .unwrap_or_else(|_| {
-                                text(StatusCode::INTERNAL_SERVER_ERROR, "response error")
-                            });
+    if let Some(allowed) = route.allowed_tools.as_deref()
+        && method == Method::POST
+        && !body.is_empty()
+    {
+        match check_allowed_tools_request(&body, allowed) {
+            AllowlistCheck::Allow {
+                filter_tools_list: should_filter,
+            } => {
+                filter_tools_list = should_filter;
+            }
+            AllowlistCheck::DisallowedTool { id } => {
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": "Tool not allowed by gateway"
                     }
-                } else if rpc_method == Some("tools/list") {
-                    filter_tools_list = true;
-                }
+                })
+                .to_string();
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap_or_else(|_| text(StatusCode::INTERNAL_SERVER_ERROR, "response error"));
+            }
+            AllowlistCheck::InvalidBody => {
+                return text(StatusCode::BAD_REQUEST, "invalid JSON-RPC request");
             }
         }
     }
@@ -741,46 +734,126 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             resp = resp.header(*name, v.clone());
         }
     }
-    if filter_tools_list && status == StatusCode::OK {
-        if let Some(allowed) = route.allowed_tools.as_deref() {
-            let content_type = upstream
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let raw = match upstream.bytes().await {
-                Ok(b) => b,
-                Err(_) => return text(StatusCode::BAD_GATEWAY, "bad upstream response"),
-            };
-            let filtered = if content_type.contains("text/event-stream") {
-                filter_sse_tools_list(&raw, allowed)
-            } else {
-                filter_json_tools_list(&raw, allowed)
-            };
-            return resp
-                .body(Body::from(filtered))
-                .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "bad upstream response"));
-        }
+    if filter_tools_list
+        && status == StatusCode::OK
+        && let Some(allowed) = route.allowed_tools.as_deref()
+    {
+        let content_type = upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let raw = match upstream.bytes().await {
+            Ok(b) => b,
+            Err(_) => return text(StatusCode::BAD_GATEWAY, "bad upstream response"),
+        };
+        let filtered = if content_type.contains("text/event-stream") {
+            filter_sse_tools_list(&raw, allowed)
+        } else {
+            filter_json_tools_list(&raw, allowed)
+        };
+        return resp
+            .body(Body::from(filtered))
+            .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "bad upstream response"));
     }
     resp.body(Body::from_stream(upstream.bytes_stream()))
         .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "bad upstream response"))
 }
 
-fn filter_tools_value(val: &mut serde_json::Value, allowed: &[String]) -> bool {
-    let Some(tools) = val
-        .get_mut("result")
-        .and_then(|r| r.get_mut("tools"))
-        .and_then(|t| t.as_array_mut())
-    else {
-        return false;
+enum AllowlistCheck {
+    Allow { filter_tools_list: bool },
+    DisallowedTool { id: serde_json::Value },
+    InvalidBody,
+}
+
+fn check_allowed_tools_request(body: &[u8], allowed: &[String]) -> AllowlistCheck {
+    if body.starts_with(b"\xef\xbb\xbf") {
+        return AllowlistCheck::InvalidBody;
+    }
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return AllowlistCheck::InvalidBody;
     };
-    tools.retain(|tool| {
-        tool.get("name")
+    let Ok(req_json) = serde_json::from_str::<serde_json::Value>(body_str) else {
+        return AllowlistCheck::InvalidBody;
+    };
+    match &req_json {
+        serde_json::Value::Object(_) => check_allowed_tools_object(&req_json, allowed),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() || items.iter().any(|item| !item.is_object()) {
+                return AllowlistCheck::InvalidBody;
+            }
+            let mut filter_tools_list = false;
+            for item in items {
+                match check_allowed_tools_object(item, allowed) {
+                    AllowlistCheck::Allow {
+                        filter_tools_list: item_filters,
+                    } => {
+                        filter_tools_list |= item_filters;
+                    }
+                    other => return other,
+                }
+            }
+            AllowlistCheck::Allow { filter_tools_list }
+        }
+        _ => AllowlistCheck::InvalidBody,
+    }
+}
+
+fn check_allowed_tools_object(item: &serde_json::Value, allowed: &[String]) -> AllowlistCheck {
+    let rpc_method = match item.get("method") {
+        None => None,
+        Some(serde_json::Value::String(m)) => Some(m.as_str()),
+        Some(_) => return AllowlistCheck::InvalidBody,
+    };
+    if rpc_method == Some("tools/call") {
+        let tool_name = item
+            .get("params")
+            .and_then(|p| p.get("name"))
             .and_then(|n| n.as_str())
-            .is_some_and(|name| allowed.iter().any(|a| a == name))
-    });
-    true
+            .unwrap_or("");
+        if !allowed.iter().any(|a| a == tool_name) {
+            let id = item.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            return AllowlistCheck::DisallowedTool { id };
+        }
+    } else if rpc_method == Some("tools/list") {
+        return AllowlistCheck::Allow {
+            filter_tools_list: true,
+        };
+    }
+    AllowlistCheck::Allow {
+        filter_tools_list: false,
+    }
+}
+
+fn filter_tools_value(val: &mut serde_json::Value, allowed: &[String]) -> bool {
+    match val {
+        serde_json::Value::Array(items) => {
+            let mut modified = false;
+            for item in items {
+                if filter_tools_value(item, allowed) {
+                    modified = true;
+                }
+            }
+            modified
+        }
+        serde_json::Value::Object(_) => {
+            let Some(tools) = val
+                .get_mut("result")
+                .and_then(|r| r.get_mut("tools"))
+                .and_then(|t| t.as_array_mut())
+            else {
+                return false;
+            };
+            tools.retain(|tool| {
+                tool.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|name| allowed.iter().any(|a| a == name))
+            });
+            true
+        }
+        _ => false,
+    }
 }
 
 fn filter_json_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
@@ -794,36 +867,82 @@ fn filter_json_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
     }
 }
 
+fn split_line_ending(chunk: &str) -> (&str, &str) {
+    if let Some(s) = chunk.strip_suffix("\r\n") {
+        (s, "\r\n")
+    } else if let Some(s) = chunk.strip_suffix('\n') {
+        (s, "\n")
+    } else {
+        (chunk, "")
+    }
+}
+
+fn flush_sse_event(
+    event_lines: &[(&str, &str, bool)],
+    data_parts: &[&str],
+    allowed: &[String],
+    out: &mut String,
+) {
+    if !data_parts.is_empty() {
+        let joined = data_parts.join("\n");
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&joined)
+            && filter_tools_value(&mut val, allowed)
+            && let Ok(serialized) = serde_json::to_string(&val)
+        {
+            let mut emitted_data = false;
+            for &(raw_chunk, eol, is_data) in event_lines {
+                if is_data {
+                    if !emitted_data {
+                        out.push_str("data: ");
+                        out.push_str(&serialized);
+                        out.push_str(eol);
+                        emitted_data = true;
+                    }
+                } else {
+                    out.push_str(raw_chunk);
+                }
+            }
+            return;
+        }
+    }
+    for &(raw_chunk, _, _) in event_lines {
+        out.push_str(raw_chunk);
+    }
+}
+
 fn filter_sse_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(raw) else {
         return raw.to_vec();
     };
     let mut out = String::with_capacity(text.len());
+    let mut event_lines: Vec<(&str, &str, bool)> = Vec::new();
+    let mut data_parts: Vec<&str> = Vec::new();
+
     for chunk in text.split_inclusive('\n') {
-        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
-        let has_nl = chunk.ends_with('\n');
-        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        let has_cr = line.ends_with('\r');
-        if let Some(data_part) = line_no_cr.strip_prefix("data:") {
-            let trimmed = data_part.trim();
-            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if filter_tools_value(&mut val, allowed) {
-                    if let Ok(serialized) = serde_json::to_string(&val) {
-                        out.push_str("data: ");
-                        out.push_str(&serialized);
-                        if has_cr {
-                            out.push('\r');
-                        }
-                        if has_nl {
-                            out.push('\n');
-                        }
-                        continue;
-                    }
-                }
-            }
+        let (line, eol) = split_line_ending(chunk);
+        if line.is_empty() {
+            flush_sse_event(&event_lines, &data_parts, allowed, &mut out);
+            event_lines.clear();
+            data_parts.clear();
+            out.push_str(chunk);
+            continue;
         }
-        out.push_str(chunk);
+        if let Some(data_part) = line.strip_prefix("data:") {
+            let value = data_part.strip_prefix(' ').unwrap_or(data_part);
+            data_parts.push(value);
+            event_lines.push((chunk, eol, true));
+        } else if line == "data" {
+            data_parts.push("");
+            event_lines.push((chunk, eol, true));
+        } else {
+            event_lines.push((chunk, eol, false));
+        }
     }
+
+    if !event_lines.is_empty() {
+        flush_sse_event(&event_lines, &data_parts, allowed, &mut out);
+    }
+
     out.into_bytes()
 }
 

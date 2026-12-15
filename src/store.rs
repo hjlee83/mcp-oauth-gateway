@@ -5,16 +5,18 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::util::{random_token, sha256_hex};
 
 pub const FLOW_TTL: u64 = 10 * 60;
 pub const CODE_TTL: u64 = 2 * 60;
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,6 +90,43 @@ pub struct Store {
     access_ttl: u64,
     refresh_ttl: u64,
     inner: Mutex<Inner>,
+    health_ttl: Duration,
+    health: Mutex<HealthCache>,
+    health_notify: Notify,
+}
+
+#[derive(Default)]
+struct HealthCache {
+    last: Option<(Instant, bool)>,
+    in_flight: bool,
+}
+
+enum HealthProbe {
+    /// Fresh cached status, or last known status while a refresh is already in flight.
+    Cached(bool),
+    /// Caller acquired the single-flight slot and must run `probe_dir`.
+    RunProbe,
+    /// Cold-start probe already in flight; caller should wait for `health_notify`.
+    Wait,
+}
+
+struct ProbeGuard<'a>(&'a Store);
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        let mut cache = self.health_lock();
+        if cache.in_flight {
+            cache.in_flight = false;
+            drop(cache);
+            self.0.health_notify.notify_waiters();
+        }
+    }
+}
+
+impl ProbeGuard<'_> {
+    fn health_lock(&self) -> std::sync::MutexGuard<'_, HealthCache> {
+        self.0.health.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 struct Inner {
@@ -120,6 +159,9 @@ impl Store {
                 flows: BTreeMap::new(),
                 codes: BTreeMap::new(),
             }),
+            health_ttl: HEALTH_CACHE_TTL,
+            health: Mutex::new(HealthCache::default()),
+            health_notify: Notify::new(),
         };
         // Fail at start when the directory is not writable, not at the first login.
         store
@@ -128,9 +170,66 @@ impl Store {
         Ok(store)
     }
 
-    pub fn writable(&self) -> bool {
-        self.save(&mut self.inner.lock().unwrap(), crate::util::now_secs())
-            .is_ok()
+    #[cfg(test)]
+    pub(crate) fn set_health_ttl(&mut self, ttl: Duration) {
+        self.health_ttl = ttl;
+    }
+
+    /// Checks whether the token store directory is writable without locking `self.inner` or
+    /// rewriting `tokens.json`. Results are cached for `health_ttl`, refreshes run on Tokio's
+    /// blocking pool, and concurrent requests during a refresh either reuse the last known
+    /// status or coalesce on the single in-flight probe.
+    pub async fn writable(&self) -> bool {
+        loop {
+            let notified = self.health_notify.notified();
+            tokio::pin!(notified);
+            // Register before checking cache state so a concurrent notify_waiters() cannot be missed.
+            notified.as_mut().enable();
+            match self.begin_health_probe() {
+                HealthProbe::Cached(ok) => return ok,
+                HealthProbe::RunProbe => {
+                    let _guard = ProbeGuard(self);
+                    let dir = self.data_dir();
+                    let ok = tokio::task::spawn_blocking(move || probe_dir(&dir))
+                        .await
+                        .unwrap_or(false);
+                    let mut cache = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.last = Some((Instant::now(), ok));
+                    cache.in_flight = false;
+                    drop(cache);
+                    self.health_notify.notify_waiters();
+                    return ok;
+                }
+                HealthProbe::Wait => {
+                    notified.await;
+                }
+            }
+        }
+    }
+
+    fn begin_health_probe(&self) -> HealthProbe {
+        let mut cache = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ok)) = cache.last
+            && at.elapsed() < self.health_ttl
+        {
+            return HealthProbe::Cached(ok);
+        }
+        if cache.in_flight {
+            return match cache.last {
+                Some((_, ok)) => HealthProbe::Cached(ok),
+                None => HealthProbe::Wait,
+            };
+        }
+        cache.in_flight = true;
+        HealthProbe::RunProbe
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
     }
 
     pub fn put_flow(&self, flow: Flow) -> String {
@@ -286,6 +385,23 @@ impl Store {
     }
 }
 
+/// Probes directory writability by creating and removing a unique temporary file without
+/// `sync_all`, leaving `tokens.json` untouched.
+fn probe_dir(dir: &Path) -> bool {
+    let probe = dir.join(format!(".healthz-probe-{}", random_token(8)));
+    let file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+    {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    drop(file);
+    std::fs::remove_file(&probe).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +526,64 @@ mod tests {
         let dir = temp_dir();
         std::fs::write(format!("{dir}/tokens.json"), "{not json").unwrap();
         assert!(Store::open(&dir, Duration::from_secs(DAY), Duration::from_secs(DAY)).is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn writable_does_not_rewrite_tokens_or_lock_inner_and_caches_with_ttl() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = temp_dir();
+        let mut s = store(&dir);
+        s.set_health_ttl(Duration::from_millis(50));
+
+        let tokens_path = format!("{dir}/tokens.json");
+        let inode_before = std::fs::metadata(&tokens_path).unwrap().ino();
+
+        // Holding `self.inner` must not block `writable()`.
+        {
+            let _guard = s.inner.lock().unwrap();
+            assert!(s.writable().await);
+            assert!(s.writable().await);
+        }
+
+        let inode_after = std::fs::metadata(&tokens_path).unwrap().ino();
+        assert_eq!(
+            inode_before, inode_after,
+            "writable must not rewrite tokens.json"
+        );
+
+        // No probe files left behind.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["tokens.json"]);
+
+        // Make the data directory read-only; cached result holds until TTL expires.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            s.writable().await,
+            "cached healthy result should be served within TTL"
+        );
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let writable_when_ro = s.writable().await;
+
+        // Restore permissions before asserting so cleanup always succeeds.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            !writable_when_ro,
+            "writable should return false after TTL expires on read-only directory"
+        );
+
+        // After TTL expires again on the restored directory, it recovers.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(s.writable().await);
+        assert_eq!(
+            std::fs::metadata(&tokens_path).unwrap().ino(),
+            inode_before,
+            "tokens.json inode must remain unchanged"
+        );
     }
 }

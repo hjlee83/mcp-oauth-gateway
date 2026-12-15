@@ -273,7 +273,7 @@ async fn authorize(State(app): State<Arc<App>>, req: Request) -> Response {
     };
 
     let verifier = random_token(32);
-    let flow_id = app.store.put_flow(Flow {
+    let Some(flow_id) = app.store.put_flow(Flow {
         redirect_uri: redirect_uri.to_string(),
         state: state_ok.to_string(),
         code_challenge,
@@ -281,7 +281,16 @@ async fn authorize(State(app): State<Arc<App>>, req: Request) -> Response {
         scope: scope.to_string(),
         central_verifier: verifier.clone(),
         expires_at: now_secs() + FLOW_TTL,
-    });
+    }) else {
+        eprintln!("authorize refused: pending flow capacity reached");
+        let mut resp = text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many pending logins; try again later",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return resp;
+    };
     redirect(&with_query(
         &format!("{}/authorize", cfg.central_auth_url),
         &[
@@ -377,13 +386,16 @@ async fn callback(State(app): State<Arc<App>>, req: Request) -> Response {
         return back("access_denied");
     }
 
-    let code = app.store.put_code(Code {
+    let Some(code) = app.store.put_code(Code {
         redirect_uri: flow.redirect_uri.clone(),
         code_challenge: flow.code_challenge.clone(),
         resource: flow.resource.clone(),
         scope: flow.scope.clone(),
         expires_at: now_secs() + CODE_TTL,
-    });
+    }) else {
+        eprintln!("callback: authorization code capacity reached");
+        return back("temporarily_unavailable");
+    };
     eprintln!("callback: owner signed in, code issued");
     redirect(&with_query(
         &flow.redirect_uri,

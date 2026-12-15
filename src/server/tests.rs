@@ -1377,3 +1377,259 @@ async fn callback_returns_temporarily_unavailable_when_codes_are_full() {
     assert_eq!(param(&back, "error"), "temporarily_unavailable");
     assert_eq!(param(&back, "state"), "st-1");
 }
+
+fn large_nested_arguments(items: usize) -> String {
+    let mut s = String::with_capacity(items * 64);
+    s.push_str(r#"{"nested":{"items":["#);
+    for i in 0..items {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(r#"{"k":"val","arr":[1,2,3,true,null,{"deep":"data"}]}"#);
+    }
+    s.push_str("]}}");
+    s
+}
+
+#[test]
+fn check_allowed_tools_request_handles_large_args_ids_and_malformed_params() {
+    let allowed = vec!["list_issues".to_string()];
+    let big_args = large_nested_arguments(4_000);
+
+    // Allowed tools/call with large nested params.arguments
+    let allowed_body = format!(
+        r#"{{"jsonrpc":"2.0","id":"req-1","method":"tools/call","params":{{"arguments":{big_args},"name":"list_issues"}}}}"#
+    );
+    assert_eq!(
+        check_allowed_tools_request(allowed_body.as_bytes(), &allowed),
+        AllowlistCheck::Allow {
+            filter_tools_list: false
+        }
+    );
+
+    // Disallowed tools/call with large nested params.arguments and various id types
+    let id_cases: Vec<(&str, &str, RpcId)> = vec![
+        ("string", r#""req-str""#, RpcId::String("req-str".into())),
+        ("u64", "42", RpcId::Number(42u64.into())),
+        ("i64", "-7", RpcId::Number((-7i64).into())),
+        (
+            "f64",
+            "1.5",
+            RpcId::Number(serde_json::Number::from_f64(1.5).unwrap()),
+        ),
+        ("null", "null", RpcId::Null),
+        ("bool", "true", RpcId::Null),
+        ("array", r#"[1,{"a":[2,3]}]"#, RpcId::Null),
+        ("object", r#"{"nested":{"k":"v"}}"#, RpcId::Null),
+    ];
+    for (label, id_json, expected_id) in id_cases {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":{id_json},"method":"tools/call","params":{{"name":"delete_repo","arguments":{big_args}}}}}"#
+        );
+        assert_eq!(
+            check_allowed_tools_request(body.as_bytes(), &allowed),
+            AllowlistCheck::DisallowedTool { id: expected_id },
+            "id case {label}"
+        );
+    }
+
+    // Missing id defaults to null
+    let missing_id = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"delete_repo"}}"#;
+    assert_eq!(
+        check_allowed_tools_request(missing_id.as_bytes(), &allowed),
+        AllowlistCheck::DisallowedTool { id: RpcId::Null }
+    );
+
+    // Non-object params and missing params are denied as DisallowedTool
+    let bad_params_cases = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":true}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":123}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"list_issues"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":["list_issues",{"x":1}]}"#,
+    ];
+    for body in bad_params_cases {
+        assert_eq!(
+            check_allowed_tools_request(body.as_bytes(), &allowed),
+            AllowlistCheck::DisallowedTool {
+                id: RpcId::Number(1u64.into())
+            },
+            "params case: {body}"
+        );
+    }
+
+    // Non-string params.name is denied as DisallowedTool
+    let bad_name_cases = [
+        r#"{"jsonrpc":"2.0","id":"n","method":"tools/call","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":"n","method":"tools/call","params":{"name":null}}"#,
+        r#"{"jsonrpc":"2.0","id":"n","method":"tools/call","params":{"name":false}}"#,
+        r#"{"jsonrpc":"2.0","id":"n","method":"tools/call","params":{"name":99}}"#,
+        r#"{"jsonrpc":"2.0","id":"n","method":"tools/call","params":{"name":["list_issues"]}}"#,
+        r#"{"jsonrpc":"2.0","id":"n","method":"tools/call","params":{"name":{"v":"list_issues"}}}"#,
+    ];
+    for body in bad_name_cases {
+        assert_eq!(
+            check_allowed_tools_request(body.as_bytes(), &allowed),
+            AllowlistCheck::DisallowedTool {
+                id: RpcId::String("n".into())
+            },
+            "name case: {body}"
+        );
+    }
+
+    // Escaped "name" key is decoded properly
+    let escaped_allowed =
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"\u006eame":"list_issues"}}"#;
+    assert_eq!(
+        check_allowed_tools_request(escaped_allowed.as_bytes(), &allowed),
+        AllowlistCheck::Allow {
+            filter_tools_list: false
+        }
+    );
+    let escaped_denied =
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"\u006eame":"delete_repo"}}"#;
+    assert_eq!(
+        check_allowed_tools_request(escaped_denied.as_bytes(), &allowed),
+        AllowlistCheck::DisallowedTool {
+            id: RpcId::Number(1u64.into())
+        }
+    );
+
+    // Duplicate params.name or null method fails closed as InvalidBody
+    let dup_name = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_issues","name":"delete_repo"}}"#;
+    assert_eq!(
+        check_allowed_tools_request(dup_name.as_bytes(), &allowed),
+        AllowlistCheck::InvalidBody
+    );
+    let null_method = r#"{"jsonrpc":"2.0","id":1,"method":null}"#;
+    assert_eq!(
+        check_allowed_tools_request(null_method.as_bytes(), &allowed),
+        AllowlistCheck::InvalidBody
+    );
+    let missing_method = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+    assert_eq!(
+        check_allowed_tools_request(missing_method.as_bytes(), &allowed),
+        AllowlistCheck::Allow {
+            filter_tools_list: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn allowed_tools_proxy_handles_large_args_ids_and_malformed_params() {
+    let fake = Arc::new(Mutex::new(Fake {
+        email: "owner@example.com".into(),
+        allowed_by: "users".into(),
+        ..Default::default()
+    }));
+    let (central, _) = fakes(fake.clone()).await;
+
+    let upstream_hits = Arc::new(Mutex::new(0usize));
+    let uh = upstream_hits.clone();
+    let upstream_router = Router::new().fallback(any(move |req: Request| {
+        let hits = uh.clone();
+        async move {
+            *hits.lock().unwrap() += 1;
+            let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"received_bytes": bytes.len()}
+            })
+            .to_string();
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        }
+    }));
+    let upstream_url = spawn(upstream_router).await;
+
+    let mut cfg = config(&central, &upstream_url);
+    cfg.routes.get_mut("github").unwrap().allowed_tools = Some(vec!["list_issues".to_string()]);
+    let store = Store::open(&cfg.data_dir, cfg.access_ttl, cfg.refresh_ttl).unwrap();
+    let app = router(Arc::new(App {
+        cfg,
+        store,
+        http: http_client(),
+    }));
+    let h = Harness { app, fake };
+    let t = tokens(&h).await;
+    let access = t["access_token"].as_str().unwrap();
+
+    let post_json = |payload: String| {
+        Request::builder()
+            .method("POST")
+            .uri("/github")
+            .header(header::AUTHORIZATION, format!("Bearer {access}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .unwrap()
+    };
+
+    let big_args = large_nested_arguments(8_000);
+
+    // 1. Disallowed tools/call with large nested arguments and string, numeric, missing, and non-scalar IDs
+    let deny_cases: Vec<(String, serde_json::Value)> = vec![
+        (
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"str-id","method":"tools/call","params":{{"arguments":{big_args},"name":"dangerous_tool"}}}}"#
+            ),
+            json!("str-id"),
+        ),
+        (
+            format!(
+                r#"{{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{{"name":"dangerous_tool","arguments":{big_args}}}}}"#
+            ),
+            json!(77),
+        ),
+        (
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"dangerous_tool","arguments":{big_args}}}}}"#
+            ),
+            serde_json::Value::Null,
+        ),
+        (
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{{"bad":[1,2]}},"method":"tools/call","params":{{"name":"dangerous_tool","arguments":{big_args}}}}}"#
+            ),
+            serde_json::Value::Null,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":88,"method":"tools/call","params":["list_issues"]}"#
+                .to_string(),
+            json!(88),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":"bad-name","method":"tools/call","params":{"name":123}}"#
+                .to_string(),
+            json!("bad-name"),
+        ),
+    ];
+
+    for (payload, expected_id) in deny_cases {
+        let (st, _, body) = send(&h.app, post_json(payload)).await;
+        assert_eq!(st, StatusCode::OK);
+        let err: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err["jsonrpc"], "2.0");
+        assert_eq!(err["id"], expected_id);
+        assert_eq!(err["error"]["code"], -32601);
+        assert_eq!(err["error"]["message"], "Tool not allowed by gateway");
+    }
+    assert_eq!(*upstream_hits.lock().unwrap(), 0);
+
+    // 2. Allowed tools/call with large nested arguments forwards full payload to upstream
+    let allowed_payload = format!(
+        r#"{{"jsonrpc":"2.0","id":"ok-1","method":"tools/call","params":{{"arguments":{big_args},"name":"list_issues"}}}}"#
+    );
+    let expected_len = allowed_payload.len();
+    let (st, _, body) = send(&h.app, post_json(allowed_payload)).await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp["result"]["received_bytes"], expected_len);
+    assert_eq!(*upstream_hits.lock().unwrap(), 1);
+}

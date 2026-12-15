@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::util::{random_token, sha256_hex};
 
@@ -41,7 +41,7 @@ pub struct TokenRec {
     pub used: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Persisted {
     tokens: BTreeMap<String, TokenRec>,
 }
@@ -91,7 +91,9 @@ pub struct Store {
     path: PathBuf,
     access_ttl: u64,
     refresh_ttl: u64,
-    inner: Mutex<Inner>,
+    persisted: RwLock<Persisted>,
+    ephemeral: Mutex<Ephemeral>,
+    write_lock: AsyncMutex<()>,
     health_ttl: Duration,
     health: Mutex<HealthCache>,
     health_notify: Notify,
@@ -204,8 +206,7 @@ impl<V: Expiring> BoundedMap<V> {
     }
 }
 
-struct Inner {
-    persisted: Persisted,
+struct Ephemeral {
     flows: BoundedMap<Flow>,
     codes: BoundedMap<Code>,
 }
@@ -219,30 +220,29 @@ impl Store {
         refresh_ttl: Duration,
     ) -> Result<Self, String> {
         let path = PathBuf::from(data_dir).join("tokens.json");
-        let persisted = match std::fs::read(&path) {
+        let mut persisted = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| format!("{}: corrupt token store: {e}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Persisted::default(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let store = Store {
+        // Fail at start when the directory is not writable, not at the first login.
+        write_persisted(&path, &mut persisted, crate::util::now_secs())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Store {
             path,
             access_ttl: access_ttl.as_secs(),
             refresh_ttl: refresh_ttl.as_secs(),
-            inner: Mutex::new(Inner {
-                persisted,
+            persisted: RwLock::new(persisted),
+            ephemeral: Mutex::new(Ephemeral {
                 flows: BoundedMap::new(MAX_FLOWS),
                 codes: BoundedMap::new(MAX_CODES),
             }),
+            write_lock: AsyncMutex::new(()),
             health_ttl: HEALTH_CACHE_TTL,
             health: Mutex::new(HealthCache::default()),
             health_notify: Notify::new(),
-        };
-        // Fail at start when the directory is not writable, not at the first login.
-        store
-            .save(&mut store.inner.lock().unwrap(), crate::util::now_secs())
-            .map_err(|e| format!("{}: {e}", store.path.display()))?;
-        Ok(store)
+        })
     }
 
     #[cfg(test)]
@@ -250,7 +250,7 @@ impl Store {
         self.health_ttl = ttl;
     }
 
-    /// Checks whether the token store directory is writable without locking `self.inner` or
+    /// Checks whether the token store directory is writable without locking `self.persisted` or
     /// rewriting `tokens.json`. Results are cached for `health_ttl`, refreshes run on Tokio's
     /// blocking pool, and concurrent requests during a refresh either reuse the last known
     /// status or coalesce on the single in-flight probe.
@@ -313,13 +313,13 @@ impl Store {
 
     fn put_flow_at(&self, flow: Flow, now: u64) -> Option<String> {
         let id = random_token(32);
-        let mut inner = self.inner.lock().unwrap();
-        inner.flows.insert(id.clone(), flow, now).then_some(id)
+        let mut ephemeral = self.ephemeral.lock().unwrap();
+        ephemeral.flows.insert(id.clone(), flow, now).then_some(id)
     }
 
     pub fn take_flow(&self, id: &str, now: u64) -> Option<Flow> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.flows.take(id, now)
+        let mut ephemeral = self.ephemeral.lock().unwrap();
+        ephemeral.flows.take(id, now)
     }
 
     pub fn put_code(&self, code: Code) -> Option<String> {
@@ -328,94 +328,101 @@ impl Store {
 
     fn put_code_at(&self, code: Code, now: u64) -> Option<String> {
         let raw = random_token(32);
-        let mut inner = self.inner.lock().unwrap();
-        inner
-            .codes
-            .insert(sha256_hex(&raw), code, now)
-            .then_some(raw)
+        let key = sha256_hex(&raw);
+        let mut ephemeral = self.ephemeral.lock().unwrap();
+        ephemeral.codes.insert(key, code, now).then_some(raw)
     }
 
     /// Codes are single use: the lookup removes it whether or not the caller then accepts it.
     pub fn take_code(&self, raw: &str, now: u64) -> Option<Code> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.codes.take(&sha256_hex(raw), now)
+        let key = sha256_hex(raw);
+        let mut ephemeral = self.ephemeral.lock().unwrap();
+        ephemeral.codes.take(&key, now)
     }
 
     /// Issues a new access and refresh token pair in a new family.
-    pub fn issue(
+    pub async fn issue(
         &self,
         resource: Option<String>,
         scope: String,
         now: u64,
     ) -> Result<Issued, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let _write_guard = self.write_lock.lock().await;
+        let mut candidate = self.persisted.read().unwrap().clone();
         let family = random_token(16);
-        let issued = self.insert_pair(&mut inner, &family, resource, scope, now);
-        self.save(&mut inner, now)?;
+        let issued = self.insert_pair(&mut candidate, &family, resource, scope, now);
+        let persisted = self.persist(candidate, now).await?;
+        *self.persisted.write().unwrap() = persisted;
         Ok(issued)
     }
 
     /// Exchanges a refresh token for a new pair (rotation). A reused refresh token means it
     /// leaked or a client raced itself: the whole family is revoked.
-    pub fn refresh(&self, raw: &str, now: u64) -> Result<Issued, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+    pub async fn refresh(&self, raw: &str, now: u64) -> Result<Issued, StoreError> {
+        let _write_guard = self.write_lock.lock().await;
         let key = sha256_hex(raw);
-        let Some(rec) = inner.persisted.tokens.get(&key).cloned() else {
-            return Err(StoreError::InvalidGrant);
+        let (rec, mut candidate) = {
+            let persisted = self.persisted.read().unwrap();
+            let Some(rec) = persisted.tokens.get(&key).cloned() else {
+                return Err(StoreError::InvalidGrant);
+            };
+            if rec.kind != Kind::Refresh || rec.expires_at <= now {
+                return Err(StoreError::InvalidGrant);
+            }
+            (rec, persisted.clone())
         };
-        if rec.kind != Kind::Refresh || rec.expires_at <= now {
-            return Err(StoreError::InvalidGrant);
-        }
         if rec.used {
-            inner.persisted.tokens.retain(|_, t| t.family != rec.family);
-            self.save(&mut inner, now)?;
+            candidate.tokens.retain(|_, t| t.family != rec.family);
+            let persisted = self.persist(candidate, now).await?;
+            *self.persisted.write().unwrap() = persisted;
             eprintln!("refresh token reused: revoked its token family");
             return Err(StoreError::InvalidGrant);
         }
         // The old refresh token stays as a used marker until it expires; older access tokens go.
-        inner
-            .persisted
+        candidate
             .tokens
             .retain(|_, t| !(t.family == rec.family && t.kind == Kind::Access));
-        if let Some(t) = inner.persisted.tokens.get_mut(&key) {
+        if let Some(t) = candidate.tokens.get_mut(&key) {
             t.used = true;
         }
-        let issued = self.insert_pair(&mut inner, &rec.family, rec.resource, rec.scope, now);
-        self.save(&mut inner, now)?;
+        let issued = self.insert_pair(&mut candidate, &rec.family, rec.resource, rec.scope, now);
+        let persisted = self.persist(candidate, now).await?;
+        *self.persisted.write().unwrap() = persisted;
         Ok(issued)
     }
 
     /// Looks up a live access token.
     pub fn access(&self, raw: &str, now: u64) -> Option<TokenRec> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .persisted
+        let key = sha256_hex(raw);
+        let persisted = self.persisted.read().unwrap();
+        persisted
             .tokens
-            .get(&sha256_hex(raw))
+            .get(&key)
             .filter(|t| t.kind == Kind::Access && t.expires_at > now)
             .cloned()
     }
 
     /// RFC 7009 revocation: revoking either token of a family revokes the whole family.
     /// Unknown tokens are not an error.
-    pub fn revoke(&self, raw: &str, now: u64) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(family) = inner
-            .persisted
-            .tokens
-            .get(&sha256_hex(raw))
-            .map(|t| t.family.clone())
-        else {
-            return Ok(());
+    pub async fn revoke(&self, raw: &str, now: u64) -> Result<(), StoreError> {
+        let _write_guard = self.write_lock.lock().await;
+        let key = sha256_hex(raw);
+        let (family, mut candidate) = {
+            let persisted = self.persisted.read().unwrap();
+            let Some(family) = persisted.tokens.get(&key).map(|t| t.family.clone()) else {
+                return Ok(());
+            };
+            (family, persisted.clone())
         };
-        inner.persisted.tokens.retain(|_, t| t.family != family);
-        self.save(&mut inner, now)?;
+        candidate.tokens.retain(|_, t| t.family != family);
+        let persisted = self.persist(candidate, now).await?;
+        *self.persisted.write().unwrap() = persisted;
         Ok(())
     }
 
     fn insert_pair(
         &self,
-        inner: &mut Inner,
+        persisted: &mut Persisted,
         family: &str,
         resource: Option<String>,
         scope: String,
@@ -426,7 +433,7 @@ impl Store {
             (&access, Kind::Access, self.access_ttl),
             (&refresh, Kind::Refresh, self.refresh_ttl),
         ] {
-            inner.persisted.tokens.insert(
+            persisted.tokens.insert(
                 sha256_hex(raw),
                 TokenRec {
                     kind,
@@ -445,21 +452,33 @@ impl Store {
         }
     }
 
-    /// Drops expired tokens and writes the file through a temporary file and a rename.
-    fn save(&self, inner: &mut Inner, now: u64) -> std::io::Result<()> {
-        inner.persisted.tokens.retain(|_, t| t.expires_at > now);
-        let bytes = serde_json::to_vec(&inner.persisted).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &self.path)
+    /// Offloads expired-token pruning, JSON serialization, and atomic disk persistence to
+    /// Tokio's blocking pool so worker threads and concurrent readers never stall on disk I/O.
+    async fn persist(&self, mut candidate: Persisted, now: u64) -> std::io::Result<Persisted> {
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            write_persisted(&path, &mut candidate, now)?;
+            Ok(candidate)
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
+}
+
+/// Drops expired tokens and writes the file through a temporary file and a rename.
+fn write_persisted(path: &Path, persisted: &mut Persisted, now: u64) -> std::io::Result<()> {
+    persisted.tokens.retain(|_, t| t.expires_at > now);
+    let bytes = serde_json::to_vec(persisted).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Probes directory writability by creating and removing a unique temporary file without
@@ -495,13 +514,16 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn issue_check_and_persist() {
+    #[tokio::test]
+    async fn issue_check_and_persist() {
         let dir = temp_dir();
         let s = store(&dir);
         // Real time: reopening prunes tokens that expired by the wall clock.
         let now = crate::util::now_secs();
-        let t = s.issue(Some("github".into()), "".into(), now).unwrap();
+        let t = s
+            .issue(Some("github".into()), "".into(), now)
+            .await
+            .unwrap();
         let rec = s.access(&t.access_token, now).unwrap();
         assert_eq!(rec.resource.as_deref(), Some("github"));
         assert_eq!(rec.expires_at, now + 30 * DAY);
@@ -524,12 +546,12 @@ mod tests {
         assert!(reopened.access(&t.access_token, now).is_some());
     }
 
-    #[test]
-    fn refresh_rotates_and_reuse_revokes_the_family() {
+    #[tokio::test]
+    async fn refresh_rotates_and_reuse_revokes_the_family() {
         let s = store(&temp_dir());
         let now = 1_000;
-        let first = s.issue(None, "".into(), now).unwrap();
-        let second = s.refresh(&first.refresh_token, now + 10).unwrap();
+        let first = s.issue(None, "".into(), now).await.unwrap();
+        let second = s.refresh(&first.refresh_token, now + 10).await.unwrap();
         assert!(
             s.access(&first.access_token, now + 10).is_none(),
             "old access token dropped"
@@ -539,7 +561,7 @@ mod tests {
         assert_eq!(rec.expires_at, now + 10 + 30 * DAY);
 
         assert!(matches!(
-            s.refresh(&first.refresh_token, now + 20),
+            s.refresh(&first.refresh_token, now + 20).await,
             Err(StoreError::InvalidGrant)
         ));
         assert!(
@@ -547,24 +569,24 @@ mod tests {
             "family revoked on reuse"
         );
         assert!(matches!(
-            s.refresh(&second.refresh_token, now + 20),
+            s.refresh(&second.refresh_token, now + 20).await,
             Err(StoreError::InvalidGrant)
         ));
     }
 
-    #[test]
-    fn refresh_expires_and_revoke_clears_family() {
+    #[tokio::test]
+    async fn refresh_expires_and_revoke_clears_family() {
         let s = store(&temp_dir());
         let now = 1_000;
-        let t = s.issue(None, "".into(), now).unwrap();
+        let t = s.issue(None, "".into(), now).await.unwrap();
         assert!(matches!(
-            s.refresh(&t.refresh_token, now + 90 * DAY),
+            s.refresh(&t.refresh_token, now + 90 * DAY).await,
             Err(StoreError::InvalidGrant)
         ));
-        let t = s.issue(None, "".into(), now).unwrap();
-        s.revoke(&t.refresh_token, now).unwrap();
+        let t = s.issue(None, "".into(), now).await.unwrap();
+        s.revoke(&t.refresh_token, now).await.unwrap();
         assert!(s.access(&t.access_token, now).is_none());
-        s.revoke("unknown", now).unwrap();
+        s.revoke("unknown", now).await.unwrap();
     }
 
     #[test]
@@ -624,7 +646,7 @@ mod tests {
 
         // At capacity: new flow is rejected and map size never exceeds MAX_FLOWS.
         assert!(s.put_flow_at(make_flow(1200 + FLOW_TTL), 1200).is_none());
-        assert_eq!(s.inner.lock().unwrap().flows.entries.len(), MAX_FLOWS);
+        assert_eq!(s.ephemeral.lock().unwrap().flows.entries.len(), MAX_FLOWS);
 
         // Consuming one flow frees a slot; its stale queue entry must not block insertion or
         // corrupt other live entries.
@@ -638,7 +660,7 @@ mod tests {
             .put_flow_at(make_flow(t_expire_first + FLOW_TTL), t_expire_first)
             .unwrap();
         assert_eq!(
-            s.inner.lock().unwrap().flows.entries.len(),
+            s.ephemeral.lock().unwrap().flows.entries.len(),
             (MAX_FLOWS - half) + 2
         );
         // Second half and replacement are still live.
@@ -654,7 +676,7 @@ mod tests {
                 .unwrap();
             assert!(s.take_flow(&id, t_churn).is_some());
         }
-        assert!(s.inner.lock().unwrap().flows.expiries.len() <= MAX_FLOWS * 2);
+        assert!(s.ephemeral.lock().unwrap().flows.expiries.len() <= MAX_FLOWS * 2);
     }
 
     #[test]
@@ -673,7 +695,7 @@ mod tests {
             issued.push(s.put_code_at(make_code(2000 + CODE_TTL), 2000).unwrap());
         }
         assert!(s.put_code_at(make_code(2050 + CODE_TTL), 2050).is_none());
-        assert_eq!(s.inner.lock().unwrap().codes.entries.len(), MAX_CODES);
+        assert_eq!(s.ephemeral.lock().unwrap().codes.entries.len(), MAX_CODES);
 
         // Taking one code frees a slot immediately.
         assert!(s.take_code(&issued[0], 2050).is_some());
@@ -685,7 +707,7 @@ mod tests {
         let fresh = s
             .put_code_at(make_code(t_after + CODE_TTL), t_after)
             .unwrap();
-        assert_eq!(s.inner.lock().unwrap().codes.entries.len(), 2);
+        assert_eq!(s.ephemeral.lock().unwrap().codes.entries.len(), 2);
         assert!(s.take_code(&extra, t_after).is_some());
         assert!(s.take_code(&fresh, t_after).is_some());
     }
@@ -709,9 +731,10 @@ mod tests {
         let tokens_path = format!("{dir}/tokens.json");
         let inode_before = std::fs::metadata(&tokens_path).unwrap().ino();
 
-        // Holding `self.inner` must not block `writable()`.
+        // Holding `self.persisted` and `self.ephemeral` must not block `writable()`.
         {
-            let _guard = s.inner.lock().unwrap();
+            let _persisted_guard = s.persisted.write().unwrap();
+            let _ephemeral_guard = s.ephemeral.lock().unwrap();
             assert!(s.writable().await);
             assert!(s.writable().await);
         }
@@ -754,5 +777,128 @@ mod tests {
             inode_before,
             "tokens.json inode must remain unchanged"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn access_does_not_block_on_writes_or_ephemeral_locks() {
+        use std::sync::Arc;
+
+        let dir = temp_dir();
+        let s = Arc::new(store(&dir));
+        let now = crate::util::now_secs();
+        let initial = s
+            .issue(Some("github".into()), "".into(), now)
+            .await
+            .unwrap();
+
+        // Holding `write_lock` and `ephemeral` must not block concurrent `access` reads.
+        {
+            let _write_guard = s.write_lock.lock().await;
+            let _ephemeral_guard = s.ephemeral.lock().unwrap();
+            let rec = s.access(&initial.access_token, now).unwrap();
+            assert_eq!(rec.resource.as_deref(), Some("github"));
+        }
+
+        // Concurrent readers and writers on a multi-threaded runtime both make progress cleanly.
+        let writer = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                for i in 0..20 {
+                    let issued = s
+                        .issue(Some("github".into()), format!("s{i}"), now)
+                        .await
+                        .unwrap();
+                    let rotated = s.refresh(&issued.refresh_token, now + 1).await.unwrap();
+                    s.revoke(&rotated.refresh_token, now + 2).await.unwrap();
+                }
+            })
+        };
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&s);
+            let token = initial.access_token.clone();
+            readers.push(tokio::spawn(async move {
+                for _ in 0..200 {
+                    assert!(s.access(&token, now + 2).is_some());
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        writer.await.unwrap();
+        for r in readers {
+            r.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_write_leaves_in_memory_state_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir();
+        let s = store(&dir);
+        let now = crate::util::now_secs();
+        let initial = s
+            .issue(Some("github".into()), "".into(), now)
+            .await
+            .unwrap();
+
+        // Make data_dir read-only so atomic persistence fails.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let issue_res = s.issue(Some("stitch".into()), "".into(), now).await;
+        let refresh_res = s.refresh(&initial.refresh_token, now + 1).await;
+        let revoke_res = s.revoke(&initial.refresh_token, now + 2).await;
+
+        // Restore permissions before assertions so temp directory cleanup always succeeds.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(matches!(issue_res, Err(StoreError::Io(_))));
+        assert!(matches!(refresh_res, Err(StoreError::Io(_))));
+        assert!(matches!(revoke_res, Err(StoreError::Io(_))));
+
+        // In-memory state must be untouched: original access token is still valid and
+        // original refresh token was NOT marked used or revoked.
+        assert!(s.access(&initial.access_token, now + 3).is_some());
+        let rotated = s.refresh(&initial.refresh_token, now + 3).await.unwrap();
+        assert!(s.access(&rotated.access_token, now + 3).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_refresh_is_serialized_and_revokes_on_reuse() {
+        use std::sync::Arc;
+
+        let dir = temp_dir();
+        let s = Arc::new(store(&dir));
+        let now = crate::util::now_secs();
+        let initial = s.issue(None, "".into(), now).await.unwrap();
+
+        let s1 = Arc::clone(&s);
+        let s2 = Arc::clone(&s);
+        let rt1 = initial.refresh_token.clone();
+        let rt2 = initial.refresh_token.clone();
+
+        let (r1, r2) = tokio::join!(
+            tokio::spawn(async move { s1.refresh(&rt1, now + 1).await }),
+            tokio::spawn(async move { s2.refresh(&rt2, now + 1).await }),
+        );
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+
+        // Exactly one refresh succeeds and the second sees the used token and revokes the family.
+        let (winner, loser) = match (r1, r2) {
+            (Ok(w), Err(l)) | (Err(l), Ok(w)) => (w, l),
+            (Ok(_), Ok(_)) => panic!("both concurrent refreshes succeeded"),
+            (Err(_), Err(_)) => panic!("both concurrent refreshes failed"),
+        };
+        assert!(matches!(loser, StoreError::InvalidGrant));
+        assert!(
+            s.access(&winner.access_token, now + 2).is_none(),
+            "second refresh reuse must have revoked the winning token family"
+        );
+        assert!(matches!(
+            s.refresh(&winner.refresh_token, now + 2).await,
+            Err(StoreError::InvalidGrant)
+        ));
     }
 }

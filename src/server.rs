@@ -1,6 +1,7 @@
 //! HTTP surface: OAuth 2.0 authorization server for one confidential client (the MCP connector),
 //! login delegated to Central Auth, and the credential-adding reverse proxy for each route.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,8 @@ use axum::response::Response;
 use axum::routing::{any, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::Deserialize;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::json;
 use url::{Url, form_urlencoded};
 
@@ -768,10 +770,325 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "bad upstream response"))
 }
 
+#[derive(Debug, PartialEq)]
 enum AllowlistCheck {
     Allow { filter_tools_list: bool },
-    DisallowedTool { id: serde_json::Value },
+    DisallowedTool { id: RpcId },
     InvalidBody,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum RpcId {
+    #[default]
+    Null,
+    String(String),
+    Number(serde_json::Number),
+}
+
+impl Serialize for RpcId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::String(s) => serializer.serialize_str(s),
+            Self::Number(n) => n.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RpcIdVisitor;
+
+        impl<'de> Visitor<'de> for RpcIdVisitor {
+            type Value = RpcId;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value for JSON-RPC id")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RpcId::Null)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RpcId::Null)
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(RpcId::Null)
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(RpcId::Number(v.into()))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(RpcId::Number(v.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(serde_json::Number::from_f64(v).map_or(RpcId::Null, RpcId::Number))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RpcId::String(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RpcId::String(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RpcId::Null)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(RpcId::Null)
+            }
+        }
+
+        deserializer.deserialize_any(RpcIdVisitor)
+    }
+}
+
+#[derive(Default)]
+enum RpcMethod {
+    #[default]
+    Missing,
+    Valid(String),
+}
+
+impl<'de> Deserialize<'de> for RpcMethod {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RpcMethodVisitor;
+
+        impl Visitor<'_> for RpcMethodVisitor {
+            type Value = RpcMethod;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON-RPC method string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RpcMethod::Valid(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RpcMethod::Valid(v))
+            }
+        }
+
+        deserializer.deserialize_string(RpcMethodVisitor)
+    }
+}
+
+struct RpcParamName(Option<String>);
+
+impl<'de> Deserialize<'de> for RpcParamName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NameVisitor;
+
+        impl<'de> Visitor<'de> for NameVisitor {
+            type Value = RpcParamName;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value for params.name")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RpcParamName(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RpcParamName(None))
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(RpcParamName(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(RpcParamName(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(RpcParamName(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(RpcParamName(None))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RpcParamName(Some(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RpcParamName(Some(v)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RpcParamName(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(RpcParamName(None))
+            }
+        }
+
+        deserializer.deserialize_any(NameVisitor)
+    }
+}
+
+#[derive(Default)]
+struct RpcParams {
+    name: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RpcParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum ParamsField {
+            Name,
+            Ignore,
+        }
+
+        impl<'de> Deserialize<'de> for ParamsField {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct FieldVisitor;
+
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = ParamsField;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("a params object field name")
+                    }
+
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        if v == "name" {
+                            Ok(ParamsField::Name)
+                        } else {
+                            Ok(ParamsField::Ignore)
+                        }
+                    }
+                }
+
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct RpcParamsVisitor;
+
+        impl<'de> Visitor<'de> for RpcParamsVisitor {
+            type Value = RpcParams;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value for JSON-RPC params")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RpcParams::default())
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RpcParams::default())
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(RpcParams::default())
+            }
+
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(RpcParams::default())
+            }
+
+            fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(RpcParams::default())
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(RpcParams::default())
+            }
+
+            fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(RpcParams::default())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RpcParams::default())
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen_name = false;
+                let mut name = None;
+                while let Some(key) = map.next_key::<ParamsField>()? {
+                    match key {
+                        ParamsField::Name => {
+                            if seen_name {
+                                return Err(de::Error::duplicate_field("name"));
+                            }
+                            seen_name = true;
+                            name = map.next_value::<RpcParamName>()?.0;
+                        }
+                        ParamsField::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RpcParams { name })
+            }
+        }
+
+        deserializer.deserialize_any(RpcParamsVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    #[serde(default)]
+    method: RpcMethod,
+    #[serde(default)]
+    params: RpcParams,
+    #[serde(default)]
+    id: RpcId,
+}
+
+enum RpcPayload {
+    Single(RpcRequest),
+    Batch(Vec<RpcRequest>),
+}
+
+impl<'de> Deserialize<'de> for RpcPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RpcPayloadVisitor;
+
+        impl<'de> Visitor<'de> for RpcPayloadVisitor {
+            type Value = RpcPayload;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON-RPC request object or non-empty batch array")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                RpcRequest::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(RpcPayload::Single)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<RpcRequest>()? {
+                    items.push(item);
+                }
+                Ok(RpcPayload::Batch(items))
+            }
+        }
+
+        deserializer.deserialize_any(RpcPayloadVisitor)
+    }
 }
 
 fn check_allowed_tools_request(body: &[u8], allowed: &[String]) -> AllowlistCheck {
@@ -781,13 +1098,13 @@ fn check_allowed_tools_request(body: &[u8], allowed: &[String]) -> AllowlistChec
     let Ok(body_str) = std::str::from_utf8(body) else {
         return AllowlistCheck::InvalidBody;
     };
-    let Ok(req_json) = serde_json::from_str::<serde_json::Value>(body_str) else {
+    let Ok(payload) = serde_json::from_str::<RpcPayload>(body_str) else {
         return AllowlistCheck::InvalidBody;
     };
-    match &req_json {
-        serde_json::Value::Object(_) => check_allowed_tools_object(&req_json, allowed),
-        serde_json::Value::Array(items) => {
-            if items.is_empty() || items.iter().any(|item| !item.is_object()) {
+    match payload {
+        RpcPayload::Single(req) => check_allowed_tools_object(req, allowed),
+        RpcPayload::Batch(items) => {
+            if items.is_empty() {
                 return AllowlistCheck::InvalidBody;
             }
             let mut filter_tools_list = false;
@@ -803,25 +1120,18 @@ fn check_allowed_tools_request(body: &[u8], allowed: &[String]) -> AllowlistChec
             }
             AllowlistCheck::Allow { filter_tools_list }
         }
-        _ => AllowlistCheck::InvalidBody,
     }
 }
 
-fn check_allowed_tools_object(item: &serde_json::Value, allowed: &[String]) -> AllowlistCheck {
-    let rpc_method = match item.get("method") {
-        None => None,
-        Some(serde_json::Value::String(m)) => Some(m.as_str()),
-        Some(_) => return AllowlistCheck::InvalidBody,
+fn check_allowed_tools_object(item: RpcRequest, allowed: &[String]) -> AllowlistCheck {
+    let rpc_method = match item.method {
+        RpcMethod::Missing => None,
+        RpcMethod::Valid(ref m) => Some(m.as_str()),
     };
     if rpc_method == Some("tools/call") {
-        let tool_name = item
-            .get("params")
-            .and_then(|p| p.get("name"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("");
+        let tool_name = item.params.name.as_deref().unwrap_or("");
         if !allowed.iter().any(|a| a == tool_name) {
-            let id = item.get("id").cloned().unwrap_or(serde_json::Value::Null);
-            return AllowlistCheck::DisallowedTool { id };
+            return AllowlistCheck::DisallowedTool { id: item.id };
         }
     } else if rpc_method == Some("tools/list") {
         return AllowlistCheck::Allow {

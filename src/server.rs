@@ -1,8 +1,12 @@
 //! HTTP surface: OAuth 2.0 authorization server for one confidential client (the MCP connector),
 //! login delegated to Central Auth, and the credential-adding reverse proxy for each route.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -13,6 +17,8 @@ use axum::response::Response;
 use axum::routing::{any, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::{Bytes, BytesMut};
+use futures_util::Stream;
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::json;
@@ -24,6 +30,7 @@ use crate::util::{ct_eq, loggable, now_secs, pkce_challenge, random_token, valid
 
 const FORM_LIMIT: usize = 16 * 1024;
 const PROXY_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const TOOLS_LIST_RESPONSE_LIMIT: usize = PROXY_BODY_LIMIT;
 /// Request headers passed to the upstream MCP server. Everything else (the connector's
 /// `Authorization`, cookies, forwarding headers) is dropped.
 const FORWARD_REQUEST: &[&str] = &[
@@ -753,15 +760,21 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let raw = match upstream.bytes().await {
+        if content_type.contains("text/event-stream") {
+            let stream = SseToolsFilterStream::new(
+                upstream.bytes_stream(),
+                allowed.to_vec(),
+                TOOLS_LIST_RESPONSE_LIMIT,
+            );
+            return resp
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "bad upstream response"));
+        }
+        let raw = match read_bounded_response(upstream, TOOLS_LIST_RESPONSE_LIMIT).await {
             Ok(b) => b,
             Err(_) => return text(StatusCode::BAD_GATEWAY, "bad upstream response"),
         };
-        let filtered = if content_type.contains("text/event-stream") {
-            filter_sse_tools_list(&raw, allowed)
-        } else {
-            filter_json_tools_list(&raw, allowed)
-        };
+        let filtered = filter_json_tools_list(&raw, allowed);
         return resp
             .body(Body::from(filtered))
             .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "bad upstream response"));
@@ -1173,6 +1186,25 @@ fn filter_tools_value(val: &mut serde_json::Value, allowed: &[String]) -> bool {
     }
 }
 
+async fn read_bounded_response(
+    mut upstream: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ()> {
+    if let Some(len) = upstream.content_length()
+        && len > limit as u64
+    {
+        return Err(());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = upstream.chunk().await.map_err(|_| ())? {
+        if chunk.len() > limit.saturating_sub(buf.len()) {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn filter_json_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
     let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw) else {
         return raw.to_vec();
@@ -1194,73 +1226,290 @@ fn split_line_ending(chunk: &str) -> (&str, &str) {
     }
 }
 
-fn flush_sse_event(
-    event_lines: &[(&str, &str, bool)],
-    data_parts: &[&str],
-    allowed: &[String],
-    out: &mut String,
-) {
-    if !data_parts.is_empty() {
-        let joined = data_parts.join("\n");
-        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&joined)
-            && filter_tools_value(&mut val, allowed)
-            && let Ok(serialized) = serde_json::to_string(&val)
+fn filter_sse_json_payload(payload: &str, allowed: &[String]) -> Option<String> {
+    let mut val = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    if !filter_tools_value(&mut val, allowed) {
+        return None;
+    }
+    serde_json::to_string(&val).ok()
+}
+
+fn sse_limit_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "SSE response exceeded buffer limit",
+    )
+}
+
+struct SseEventLine {
+    raw: Bytes,
+    eol_start: usize,
+    data_start: Option<usize>,
+}
+
+struct SseToolsFilter {
+    allowed: Vec<String>,
+    limit: usize,
+    pending_line: BytesMut,
+    event_lines: Vec<SseEventLine>,
+    buffered_event_bytes: usize,
+    ready: VecDeque<Bytes>,
+}
+
+impl SseToolsFilter {
+    fn new(allowed: Vec<String>, limit: usize) -> Self {
+        Self {
+            allowed,
+            limit,
+            pending_line: BytesMut::new(),
+            event_lines: Vec::new(),
+            buffered_event_bytes: 0,
+            ready: VecDeque::new(),
+        }
+    }
+
+    fn check_line_growth(&self, add_len: usize) -> Result<(), io::Error> {
+        let next_line_len = self.pending_line.len().saturating_add(add_len);
+        if next_line_len > self.limit {
+            return Err(sse_limit_error());
+        }
+        // A line longer than 2 bytes cannot be an event-terminating blank line (\n or \r\n),
+        // so enforce the combined event + line cap immediately before allocating.
+        if next_line_len > 2 && self.buffered_event_bytes.saturating_add(next_line_len) > self.limit
         {
+            return Err(sse_limit_error());
+        }
+        Ok(())
+    }
+
+    fn push_chunk(&mut self, chunk: Bytes) -> Result<(), io::Error> {
+        let mut pos = 0;
+        while pos < chunk.len() {
+            if let Some(rel_nl) = chunk[pos..].iter().position(|&b| b == b'\n') {
+                let end = pos + rel_nl + 1;
+                let part_len = end - pos;
+                self.check_line_growth(part_len)?;
+                let line = if self.pending_line.is_empty() {
+                    chunk.slice(pos..end)
+                } else {
+                    self.pending_line.extend_from_slice(&chunk[pos..end]);
+                    self.pending_line.split().freeze()
+                };
+                self.process_line(line)?;
+                pos = end;
+            } else {
+                let rem = &chunk[pos..];
+                self.check_line_growth(rem.len())?;
+                self.pending_line.extend_from_slice(rem);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_line(&mut self, raw: Bytes) -> Result<(), io::Error> {
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            if self.event_lines.is_empty() {
+                self.ready.push_back(raw);
+            } else {
+                if self.buffered_event_bytes.saturating_add(raw.len()) > self.limit {
+                    return Err(sse_limit_error());
+                }
+                self.buffered_event_bytes += raw.len();
+                self.event_lines.push(SseEventLine {
+                    raw,
+                    eol_start: 0,
+                    data_start: None,
+                });
+            }
+            return Ok(());
+        };
+
+        let (line, _eol) = split_line_ending(text);
+        if line.is_empty() {
+            self.flush_event();
+            self.ready.push_back(raw);
+            return Ok(());
+        }
+
+        let data_start = if let Some(rest) = line.strip_prefix("data:") {
+            Some(if rest.starts_with(' ') { 6 } else { 5 })
+        } else if line == "data" {
+            Some(4)
+        } else {
+            None
+        };
+
+        if data_start.is_none() && self.event_lines.is_empty() {
+            self.ready.push_back(raw);
+            return Ok(());
+        }
+
+        if self.buffered_event_bytes.saturating_add(raw.len()) > self.limit {
+            return Err(sse_limit_error());
+        }
+        let eol_start = line.len();
+        self.buffered_event_bytes += raw.len();
+        self.event_lines.push(SseEventLine {
+            raw,
+            eol_start,
+            data_start,
+        });
+        Ok(())
+    }
+
+    fn flush_event(&mut self) {
+        if self.event_lines.is_empty() {
+            return;
+        }
+        let data_count = self
+            .event_lines
+            .iter()
+            .filter(|l| l.data_start.is_some())
+            .count();
+        let filtered_json = if data_count == 1 {
+            let dl = self
+                .event_lines
+                .iter()
+                .find(|l| l.data_start.is_some())
+                .unwrap();
+            let start = dl.data_start.unwrap();
+            let payload = std::str::from_utf8(&dl.raw[start..dl.eol_start]).unwrap();
+            filter_sse_json_payload(payload, &self.allowed)
+        } else if data_count > 1 {
+            let mut joined = String::with_capacity(self.buffered_event_bytes);
+            let mut first = true;
+            for l in &self.event_lines {
+                if let Some(start) = l.data_start {
+                    if !first {
+                        joined.push('\n');
+                    }
+                    first = false;
+                    let part = std::str::from_utf8(&l.raw[start..l.eol_start]).unwrap();
+                    joined.push_str(part);
+                }
+            }
+            filter_sse_json_payload(&joined, &self.allowed)
+        } else {
+            None
+        };
+
+        if let Some(serialized) = filtered_json {
+            let mut out = BytesMut::with_capacity(serialized.len() + 16);
             let mut emitted_data = false;
-            for &(raw_chunk, eol, is_data) in event_lines {
-                if is_data {
+            for l in self.event_lines.drain(..) {
+                if l.data_start.is_some() {
                     if !emitted_data {
-                        out.push_str("data: ");
-                        out.push_str(&serialized);
-                        out.push_str(eol);
+                        out.extend_from_slice(b"data: ");
+                        out.extend_from_slice(serialized.as_bytes());
+                        out.extend_from_slice(&l.raw[l.eol_start..]);
                         emitted_data = true;
                     }
                 } else {
-                    out.push_str(raw_chunk);
+                    out.extend_from_slice(&l.raw);
                 }
             }
-            return;
+            self.ready.push_back(out.freeze());
+        } else {
+            for l in self.event_lines.drain(..) {
+                self.ready.push_back(l.raw);
+            }
         }
+        self.buffered_event_bytes = 0;
     }
-    for &(raw_chunk, _, _) in event_lines {
-        out.push_str(raw_chunk);
+
+    fn finish(&mut self) -> Result<(), io::Error> {
+        if !self.pending_line.is_empty() {
+            let tail = self.pending_line.split().freeze();
+            self.process_line(tail)?;
+        }
+        self.flush_event();
+        Ok(())
+    }
+
+    fn clear_buffers(&mut self) {
+        self.pending_line.clear();
+        self.event_lines.clear();
+        self.buffered_event_bytes = 0;
+        self.ready.clear();
+    }
+
+    fn pop_ready(&mut self) -> Option<Bytes> {
+        self.ready.pop_front()
     }
 }
 
+struct SseToolsFilterStream<S> {
+    inner: Pin<Box<S>>,
+    filter: SseToolsFilter,
+    finished: bool,
+}
+
+impl<S> SseToolsFilterStream<S> {
+    fn new(inner: S, allowed: Vec<String>, limit: usize) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            filter: SseToolsFilter::new(allowed, limit),
+            finished: false,
+        }
+    }
+}
+
+impl<S, E> Stream for SseToolsFilterStream<S>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    E: fmt::Display,
+{
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(chunk) = this.filter.pop_ready() {
+                return Poll::Ready(Some(Ok(chunk)));
+            }
+            if this.finished {
+                return Poll::Ready(None);
+            }
+            match this.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if let Err(err) = this.filter.push_chunk(chunk) {
+                        this.finished = true;
+                        this.filter.clear_buffers();
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.finished = true;
+                    this.filter.clear_buffers();
+                    return Poll::Ready(Some(Err(io::Error::other(err.to_string()))));
+                }
+                Poll::Ready(None) => {
+                    this.finished = true;
+                    if let Err(err) = this.filter.finish() {
+                        this.filter.clear_buffers();
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn filter_sse_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return raw.to_vec();
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut event_lines: Vec<(&str, &str, bool)> = Vec::new();
-    let mut data_parts: Vec<&str> = Vec::new();
-
-    for chunk in text.split_inclusive('\n') {
-        let (line, eol) = split_line_ending(chunk);
-        if line.is_empty() {
-            flush_sse_event(&event_lines, &data_parts, allowed, &mut out);
-            event_lines.clear();
-            data_parts.clear();
-            out.push_str(chunk);
-            continue;
-        }
-        if let Some(data_part) = line.strip_prefix("data:") {
-            let value = data_part.strip_prefix(' ').unwrap_or(data_part);
-            data_parts.push(value);
-            event_lines.push((chunk, eol, true));
-        } else if line == "data" {
-            data_parts.push("");
-            event_lines.push((chunk, eol, true));
-        } else {
-            event_lines.push((chunk, eol, false));
-        }
+    let mut filter = SseToolsFilter::new(allowed.to_vec(), usize::MAX);
+    let _ = filter.push_chunk(Bytes::copy_from_slice(raw));
+    let _ = filter.finish();
+    let mut out = Vec::with_capacity(raw.len());
+    while let Some(chunk) = filter.pop_ready() {
+        out.extend_from_slice(&chunk);
     }
-
-    if !event_lines.is_empty() {
-        flush_sse_event(&event_lines, &data_parts, allowed, &mut out);
-    }
-
-    out.into_bytes()
+    out
 }
 
 fn not_found_path(path: &str) -> Response {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
-use crate::util::{random_token, sha256_hex};
+use crate::util::{log_line, random_token, sha256_hex};
 
 pub const FLOW_TTL: u64 = 10 * 60;
 pub const CODE_TTL: u64 = 2 * 60;
@@ -375,7 +375,8 @@ impl Store {
             candidate.tokens.retain(|_, t| t.family != rec.family);
             let persisted = self.persist(candidate, now).await?;
             *self.persisted.write().unwrap() = persisted;
-            eprintln!("refresh token reused: revoked its token family");
+            drop(_write_guard);
+            log_line("refresh token reused: revoked its token family");
             return Err(StoreError::InvalidGrant);
         }
         // The old refresh token stays as a used marker until it expires; older access tokens go.

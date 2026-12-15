@@ -26,7 +26,9 @@ use url::{Url, form_urlencoded};
 
 use crate::config::{Config, Route};
 use crate::store::{CODE_TTL, Code, FLOW_TTL, Flow, Issued, Store, StoreError};
-use crate::util::{ct_eq, loggable, now_secs, pkce_challenge, random_token, valid_pkce_value};
+use crate::util::{
+    ct_eq, log_line, loggable, now_secs, pkce_challenge, random_token, valid_pkce_value,
+};
 
 const FORM_LIMIT: usize = 16 * 1024;
 const PROXY_BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -232,18 +234,18 @@ async fn authorize(State(app): State<Arc<App>>, req: Request) -> Response {
         return text(StatusCode::BAD_REQUEST, "invalid request");
     };
     if !ct_eq(client_id, &cfg.client_id) {
-        eprintln!(
+        log_line(format!(
             "authorize refused: unknown client_id=\"{}\"",
             loggable(client_id, 128)
-        );
+        ));
         return text(StatusCode::BAD_REQUEST, "unknown client");
     }
     if !cfg.redirect_uris.iter().any(|u| u == redirect_uri) {
         // This line is how the connector's real redirect URI is found: add it to OAUTH_REDIRECT_URIS.
-        eprintln!(
+        log_line(format!(
             "authorize refused: unregistered redirect_uri=\"{}\" (add it to OAUTH_REDIRECT_URIS to allow it)",
             loggable(redirect_uri, 512)
-        );
+        ));
         return text(StatusCode::BAD_REQUEST, "redirect_uri is not registered");
     }
     // From here on errors go back to the connector (RFC 6749 4.1.2.1).
@@ -288,7 +290,7 @@ async fn authorize(State(app): State<Arc<App>>, req: Request) -> Response {
         central_verifier: verifier.clone(),
         expires_at: now_secs() + FLOW_TTL,
     }) else {
-        eprintln!("authorize refused: pending flow capacity reached");
+        log_line("authorize refused: pending flow capacity reached");
         let mut resp = text(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many pending logins; try again later",
@@ -334,10 +336,10 @@ async fn callback(State(app): State<Arc<App>>, req: Request) -> Response {
         ))
     };
     if !get("error").is_empty() || get("code").is_empty() {
-        eprintln!(
+        log_line(format!(
             "callback: Central Auth returned error=\"{}\"",
             loggable(get("error"), 64)
-        );
+        ));
         return back("access_denied");
     }
 
@@ -369,12 +371,15 @@ async fn callback(State(app): State<Arc<App>>, req: Request) -> Response {
         {
             Ok(u) => u,
             Err(e) => {
-                eprintln!("callback: unreadable Central Auth response: {e}");
+                log_line(format!("callback: unreadable Central Auth response: {e}"));
                 return back("server_error");
             }
         },
         Ok(r) => {
-            eprintln!("callback: Central Auth /token answered {}", r.status());
+            log_line(format!(
+                "callback: Central Auth /token answered {}",
+                r.status()
+            ));
             return back(if r.status() == StatusCode::FORBIDDEN {
                 "access_denied"
             } else {
@@ -382,13 +387,13 @@ async fn callback(State(app): State<Arc<App>>, req: Request) -> Response {
             });
         }
         Err(e) => {
-            eprintln!("callback: Central Auth unreachable: {e}");
+            log_line(format!("callback: Central Auth unreachable: {e}"));
             return back("server_error");
         }
     };
     let email = user.email.to_ascii_lowercase();
     if user.allowed_by != "users" || !cfg.allowed_emails.contains(&email) {
-        eprintln!("callback: login refused (not an allowed user)");
+        log_line("callback: login refused (not an allowed user)");
         return back("access_denied");
     }
 
@@ -399,10 +404,10 @@ async fn callback(State(app): State<Arc<App>>, req: Request) -> Response {
         scope: flow.scope.clone(),
         expires_at: now_secs() + CODE_TTL,
     }) else {
-        eprintln!("callback: authorization code capacity reached");
+        log_line("callback: authorization code capacity reached");
         return back("temporarily_unavailable");
     };
-    eprintln!("callback: owner signed in, code issued");
+    log_line("callback: owner signed in, code issued");
     redirect(&with_query(
         &flow.redirect_uri,
         &[("code", &code), ("state", &flow.state)],
@@ -499,7 +504,7 @@ fn store_failure(e: StoreError) -> Response {
     match e {
         StoreError::InvalidGrant => oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"),
         StoreError::Io(e) => {
-            eprintln!("token store write failed: {e}");
+            log_line(format!("token store write failed: {e}"));
             oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error")
         }
     }
@@ -511,7 +516,7 @@ async fn token(State(app): State<Arc<App>>, req: Request) -> Response {
         Err(r) => return *r,
     };
     if !client_authenticated(&app.cfg, &headers, &form) {
-        eprintln!("token refused: client authentication failed");
+        log_line("token refused: client authentication failed");
         return invalid_client(&headers);
     }
     let get = |k: &str| single(&form, k);
@@ -544,7 +549,7 @@ async fn token(State(app): State<Arc<App>>, req: Request) -> Response {
             }
             match app.store.issue(c.resource, c.scope, now).await {
                 Ok(t) => {
-                    eprintln!("token: issued a new token family");
+                    log_line("token: issued a new token family");
                     issued_response(&app, t)
                 }
                 Err(e) => store_failure(e),
@@ -649,21 +654,24 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
     let Some(bearer) = bearer.filter(|b| !b.is_empty()) else {
-        eprintln!("proxy {} /{name} -> 401 (no bearer token)", req.method());
+        log_line(format!(
+            "proxy {} /{name} -> 401 (no bearer token)",
+            req.method()
+        ));
         return unauthorized(&app, &name, false);
     };
     let Some(rec) = app.store.access(bearer, now_secs()) else {
-        eprintln!(
+        log_line(format!(
             "proxy {} /{name} -> 401 (unknown or expired token)",
             req.method()
-        );
+        ));
         return unauthorized(&app, &name, true);
     };
     // Every route belongs to the one owner and the one client. The Gemini connector reuses a token
     // across connectors of the same issuer (one bound to /github reaches /stitch), so a route
     // mismatch is logged and allowed instead of answered with 403.
     if let Some(bound) = rec.resource.as_deref().filter(|r| *r != name) {
-        eprintln!("proxy /{name}: accepted a token bound to /{bound}");
+        log_line(format!("proxy /{name}: accepted a token bound to /{bound}"));
     }
 
     let method = req.method().clone();
@@ -729,19 +737,19 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let upstream = match out.send().await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!(
+            log_line(format!(
                 "proxy {method} /{name}: upstream error: {}",
                 e.without_url()
-            );
+            ));
             return text(StatusCode::BAD_GATEWAY, "upstream unreachable");
         }
     };
     let status = upstream.status();
-    eprintln!(
+    log_line(format!(
         "proxy {method} /{name} -> {} ({} ms)",
         status.as_u16(),
         started.elapsed().as_millis()
-    );
+    ));
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         // The upstream rejected the gateway's own credential. Passing its 401 through would make
         // the connector restart OAuth against this gateway, which cannot fix it.
@@ -1519,7 +1527,7 @@ fn filter_sse_tools_list(raw: &[u8], allowed: &[String]) -> Vec<u8> {
 }
 
 fn not_found_path(path: &str) -> Response {
-    eprintln!("not found: {}", loggable(path, 200));
+    log_line(format!("not found: {}", loggable(path, 200)));
     text(StatusCode::NOT_FOUND, "not found")
 }
 

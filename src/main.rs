@@ -10,6 +10,7 @@ mod store;
 mod util;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 fn main() {
     if let Err(e) = run() {
@@ -33,7 +34,7 @@ fn run() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(async move {
+    let res = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&cfg.addr)
             .await
             .map_err(|e| format!("{}: {e}", cfg.addr))?;
@@ -49,11 +50,14 @@ fn run() -> Result<(), String> {
             store,
             http: server::http_client(),
         }));
+        util::init_logger();
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown())
             .await
             .map_err(|e| e.to_string())
-    })
+    });
+    util::flush_logger(Duration::from_secs(2));
+    res
 }
 
 async fn shutdown() {

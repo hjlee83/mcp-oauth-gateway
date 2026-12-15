@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
-use crate::util::{log_line, random_token, sha256_hex};
+use crate::util::{log_line, random_token, sha256_hex, sha256_hex_buf};
 
 pub const FLOW_TTL: u64 = 10 * 60;
 pub const CODE_TTL: u64 = 2 * 60;
@@ -211,6 +211,22 @@ struct Ephemeral {
     codes: BoundedMap<Code>,
 }
 
+struct PreparedPair {
+    issued: Issued,
+    access_key: String,
+    access_rec: TokenRec,
+    refresh_key: String,
+    refresh_rec: TokenRec,
+}
+
+impl PreparedPair {
+    fn insert_into(self, persisted: &mut Persisted) -> Issued {
+        persisted.tokens.insert(self.access_key, self.access_rec);
+        persisted.tokens.insert(self.refresh_key, self.refresh_rec);
+        self.issued
+    }
+}
+
 impl Store {
     /// Opens the store. A missing file starts empty; an unreadable or corrupt one is an error,
     /// so a bad disk never silently logs the owner out.
@@ -335,9 +351,9 @@ impl Store {
 
     /// Codes are single use: the lookup removes it whether or not the caller then accepts it.
     pub fn take_code(&self, raw: &str, now: u64) -> Option<Code> {
-        let key = sha256_hex(raw);
+        let key = sha256_hex_buf(raw);
         let mut ephemeral = self.ephemeral.lock().unwrap();
-        ephemeral.codes.take(&key, now)
+        ephemeral.codes.take(key.as_str(), now)
     }
 
     /// Issues a new access and refresh token pair in a new family.
@@ -347,10 +363,11 @@ impl Store {
         scope: String,
         now: u64,
     ) -> Result<Issued, StoreError> {
+        let family = random_token(16);
+        let pair = self.prepare_pair(&family, resource, scope, now);
         let _write_guard = self.write_lock.lock().await;
         let mut candidate = self.persisted.read().unwrap().clone();
-        let family = random_token(16);
-        let issued = self.insert_pair(&mut candidate, &family, resource, scope, now);
+        let issued = pair.insert_into(&mut candidate);
         let persisted = self.persist(candidate, now).await?;
         *self.persisted.write().unwrap() = persisted;
         Ok(issued)
@@ -359,11 +376,11 @@ impl Store {
     /// Exchanges a refresh token for a new pair (rotation). A reused refresh token means it
     /// leaked or a client raced itself: the whole family is revoked.
     pub async fn refresh(&self, raw: &str, now: u64) -> Result<Issued, StoreError> {
+        let key = sha256_hex_buf(raw);
         let _write_guard = self.write_lock.lock().await;
-        let key = sha256_hex(raw);
         let (rec, mut candidate) = {
             let persisted = self.persisted.read().unwrap();
-            let Some(rec) = persisted.tokens.get(&key).cloned() else {
+            let Some(rec) = persisted.tokens.get(key.as_str()).cloned() else {
                 return Err(StoreError::InvalidGrant);
             };
             if rec.kind != Kind::Refresh || rec.expires_at <= now {
@@ -383,10 +400,12 @@ impl Store {
         candidate
             .tokens
             .retain(|_, t| !(t.family == rec.family && t.kind == Kind::Access));
-        if let Some(t) = candidate.tokens.get_mut(&key) {
+        if let Some(t) = candidate.tokens.get_mut(key.as_str()) {
             t.used = true;
         }
-        let issued = self.insert_pair(&mut candidate, &rec.family, rec.resource, rec.scope, now);
+        let issued = self
+            .prepare_pair(&rec.family, rec.resource, rec.scope, now)
+            .insert_into(&mut candidate);
         let persisted = self.persist(candidate, now).await?;
         *self.persisted.write().unwrap() = persisted;
         Ok(issued)
@@ -394,11 +413,11 @@ impl Store {
 
     /// Looks up a live access token.
     pub fn access(&self, raw: &str, now: u64) -> Option<TokenRec> {
-        let key = sha256_hex(raw);
+        let key = sha256_hex_buf(raw);
         let persisted = self.persisted.read().unwrap();
         persisted
             .tokens
-            .get(&key)
+            .get(key.as_str())
             .filter(|t| t.kind == Kind::Access && t.expires_at > now)
             .cloned()
     }
@@ -406,11 +425,11 @@ impl Store {
     /// RFC 7009 revocation: revoking either token of a family revokes the whole family.
     /// Unknown tokens are not an error.
     pub async fn revoke(&self, raw: &str, now: u64) -> Result<(), StoreError> {
+        let key = sha256_hex_buf(raw);
         let _write_guard = self.write_lock.lock().await;
-        let key = sha256_hex(raw);
         let (family, mut candidate) = {
             let persisted = self.persisted.read().unwrap();
-            let Some(family) = persisted.tokens.get(&key).map(|t| t.family.clone()) else {
+            let Some(family) = persisted.tokens.get(key.as_str()).map(|t| t.family.clone()) else {
                 return Ok(());
             };
             (family, persisted.clone())
@@ -421,35 +440,42 @@ impl Store {
         Ok(())
     }
 
-    fn insert_pair(
+    fn prepare_pair(
         &self,
-        persisted: &mut Persisted,
         family: &str,
         resource: Option<String>,
         scope: String,
         now: u64,
-    ) -> Issued {
+    ) -> PreparedPair {
         let (access, refresh) = (random_token(32), random_token(32));
-        for (raw, kind, ttl) in [
-            (&access, Kind::Access, self.access_ttl),
-            (&refresh, Kind::Refresh, self.refresh_ttl),
-        ] {
-            persisted.tokens.insert(
-                sha256_hex(raw),
-                TokenRec {
-                    kind,
-                    family: family.to_string(),
-                    expires_at: now + ttl,
-                    resource: resource.clone(),
-                    scope: scope.clone(),
-                    used: false,
-                },
-            );
-        }
-        Issued {
-            access_token: access,
-            refresh_token: refresh,
-            scope,
+        let access_key = sha256_hex(&access);
+        let refresh_key = sha256_hex(&refresh);
+        let access_rec = TokenRec {
+            kind: Kind::Access,
+            family: family.to_string(),
+            expires_at: now + self.access_ttl,
+            resource: resource.clone(),
+            scope: scope.clone(),
+            used: false,
+        };
+        let refresh_rec = TokenRec {
+            kind: Kind::Refresh,
+            family: family.to_string(),
+            expires_at: now + self.refresh_ttl,
+            resource,
+            scope: scope.clone(),
+            used: false,
+        };
+        PreparedPair {
+            issued: Issued {
+                access_token: access,
+                refresh_token: refresh,
+                scope,
+            },
+            access_key,
+            access_rec,
+            refresh_key,
+            refresh_rec,
         }
     }
 

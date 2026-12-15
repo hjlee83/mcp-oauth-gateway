@@ -16,12 +16,45 @@ pub fn random_token(bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(buf)
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Stack-allocated 64-byte lowercase hex SHA-256 digest.
+pub struct Sha256Hex([u8; 64]);
+
+impl Sha256Hex {
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("ASCII hex digest is valid UTF-8")
+    }
+}
+
+impl std::ops::Deref for Sha256Hex {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for Sha256Hex {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Computes lowercase hex SHA-256 into a fixed stack buffer with zero heap allocations.
+pub fn sha256_hex_buf(s: &str) -> Sha256Hex {
+    let digest = Sha256::digest(s.as_bytes());
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+    }
+    Sha256Hex(out)
+}
+
 /// Hex SHA-256: the form tokens are stored in, so the store file never holds a usable token.
 pub fn sha256_hex(s: &str) -> String {
-    Sha256::digest(s.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    sha256_hex_buf(s).as_str().to_owned()
 }
 
 /// RFC 7636 S256 code challenge of `verifier`.
@@ -241,7 +274,21 @@ mod tests {
         assert!(!ct_eq("abc", "abcd"));
         assert_eq!(loggable("a\nb\u{7f}c", 10), "a?b?c");
         assert_eq!(loggable("abcdef", 3), "abc");
-        assert_eq!(sha256_hex("").len(), 64);
+        assert_eq!(
+            sha256_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex("héllo 🦀"),
+            "a0b678a5713fed2dee7c25ac8488f61bbc6661747620e406a30a211d9cb3b1e8"
+        );
+        for input in ["", "abc", "héllo 🦀"] {
+            assert_eq!(sha256_hex_buf(input).as_str(), sha256_hex(input));
+        }
         assert!(!valid_pkce_value("short"));
     }
 
